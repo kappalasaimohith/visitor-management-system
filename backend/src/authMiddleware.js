@@ -7,16 +7,13 @@ export default async function authMiddleware(req, res, next) {
   if (!token) return res.status(401).json({ error: 'No token' });
 
   try {
-    // Verify Supabase access token
     const { data, error } = await supabaseAdmin.auth.getUser(token);
     if (error || !data?.user) {
       return res.status(401).json({ error: 'Invalid token' });
     }
 
-    // Attach auth user info
     req.user = data.user;
 
-    // Fetch from "users" table (not profiles). If missing, auto-bootstrap a minimal record
     let { data: userRow, error: userErr } = await supabaseAdmin
       .from('users')
       .select('*')
@@ -24,61 +21,95 @@ export default async function authMiddleware(req, res, next) {
       .maybeSingle();
 
     if (userErr) {
+      console.error('auth user lookup error:', userErr);
       return res.status(500).json({ error: 'Failed to load user record' });
     }
 
     if (!userRow) {
-      // Auto-create a household and user row with default resident role
-      const displayName = data.user.user_metadata?.full_name || data.user.email || 'New User';
+      const displayName =
+        data.user.user_metadata?.name ||
+        data.user.user_metadata?.full_name ||
+        data.user.email ||
+        'New User';
+      const registeredRole = ['resident', 'guard', 'admin'].includes(data.user.user_metadata?.role)
+        ? data.user.user_metadata.role
+        : 'resident';
 
-      const { data: household, error: hhErr } = await supabaseAdmin
-        .from('households')
-        .insert([{ name: `${displayName}'s Household`, flat_no: null }])
-        .select('*')
-        .maybeSingle();
+      let householdId = null;
+      if (registeredRole === 'resident') {
+        const joinCode = String(data.user.user_metadata?.join_code || '').trim().toUpperCase();
+        if (joinCode) {
+          const { data: existingHh } = await supabaseAdmin
+            .from('households')
+            .select('id')
+            .ilike('join_code', joinCode)
+            .maybeSingle();
+          householdId = existingHh?.id || null;
+        }
 
-      if (hhErr) {
-        return res.status(500).json({ error: 'Failed to bootstrap household' });
+        if (!householdId) {
+          const { data: household, error: hhErr } = await supabaseAdmin
+            .from('households')
+            .insert([
+              {
+                name: data.user.user_metadata?.household_name || `${displayName}'s Household`,
+                flat_no: data.user.user_metadata?.flat_no || null,
+                block: data.user.user_metadata?.block || null,
+              },
+            ])
+            .select('*')
+            .maybeSingle();
+
+          if (hhErr) {
+            console.error('auth bootstrap household error:', hhErr);
+            return res.status(500).json({ error: 'Failed to bootstrap household' });
+          }
+          householdId = household?.id || null;
+        }
       }
-
-      // Check if role was set during registration
-      const registeredRole = data.user.user_metadata?.role || 'resident';
 
       const { data: insertedUser, error: insErr } = await supabaseAdmin
         .from('users')
-        .insert([
-          {
-            id: data.user.id,
-            display_name: displayName,
-            household_id: registeredRole === 'guard' ? null : household?.id, // guards don't need household
-            role: registeredRole,
-          },
-        ])
+        .upsert(
+          [
+            {
+              id: data.user.id,
+              display_name: displayName,
+              email: data.user.email || null,
+              phone: data.user.user_metadata?.phone || null,
+              household_id: householdId,
+              role: registeredRole,
+              roles: [registeredRole],
+            },
+          ],
+          { onConflict: 'id' }
+        )
         .select('*')
         .maybeSingle();
 
       if (insErr) {
+        console.error('auth bootstrap user error:', insErr);
         return res.status(500).json({ error: 'Failed to bootstrap user' });
       }
 
       userRow = insertedUser;
     }
 
-    // Attach user record (has household_id, role, etc.)
-    // Normalize roles: DB stores roles as text[] named 'roles'. For convenience set
-    // profile.roles (array) and profile.role (first role string) for existing code.
-    if (userRow.roles && Array.isArray(userRow.roles)) {
-      userRow.roles = userRow.roles;
-      userRow.role = userRow.roles[0] || null;
-    } else if (userRow.role) {
-      // legacy single role column
-      userRow.roles = [userRow.role];
-    } else {
-      userRow.roles = ['resident'];
-      userRow.role = 'resident';
+    if (userRow?.is_active === false) {
+      return res.status(403).json({ error: 'Your account has been deactivated. Contact an administrator.' });
     }
 
-    req.profile = userRow; // keep same name "profile" to avoid editing all routes
+    // Normalize role and roles[] so all routes work consistently
+    if (userRow.role && (!Array.isArray(userRow.roles) || userRow.roles.length === 0)) {
+      userRow.roles = [userRow.role];
+    } else if (Array.isArray(userRow.roles) && userRow.roles.length > 0 && !userRow.role) {
+      userRow.role = userRow.roles[0];
+    } else if (!userRow.role) {
+      userRow.role = 'resident';
+      userRow.roles = ['resident'];
+    }
+
+    req.profile = userRow;
     next();
   } catch (err) {
     console.error('auth error', err);

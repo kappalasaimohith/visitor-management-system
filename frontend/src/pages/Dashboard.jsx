@@ -1,274 +1,630 @@
-import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+import AppShell from "../components/AppShell";
+import { apiFetch, formatDateTime, formatRelativeTime } from "../utils/api";
 import { supabase } from "../supabaseClient";
-import Navbar from "../components/Navbar";
-import Profile from "./Profile";
+import { useToast } from "../components/ToastContext";
+import { StatusBadge, VisitorTypeBadge } from "../components/StatusBadge";
+import PassCardModal from "../components/PassCardModal";
+import VisitorDetailModal from "../components/VisitorDetailModal";
+import DenyModal from "../components/DenyModal";
+import {
+  AlertTriangleIcon,
+  BadgeCheckIcon,
+  DoorOpenIcon,
+  MegaphoneIcon,
+  PackageIcon,
+  PlusIcon,
+  QrCodeIcon,
+  SearchIcon,
+  SirenIcon,
+  SparklesIcon,
+  UserPlusIcon,
+} from "../components/Icons";
 
 export default function Dashboard() {
-  const [visitors, setVisitors] = useState([]);
+  const { toast } = useToast();
   const [profile, setProfile] = useState(null);
-  const [showProfile, setShowProfile] = useState(false);
-  const [loadingVisitors, setLoadingVisitors] = useState(true);
-  const navigate = useNavigate();
+  const [visitors, setVisitors] = useState([]);
+  const [parcels, setParcels] = useState([]);
+  const [broadcasts, setBroadcasts] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  const [passVisitor, setPassVisitor] = useState(null);
+  const [detailVisitor, setDetailVisitor] = useState(null);
+  const [denyTarget, setDenyTarget] = useState(null);
+  const [actionLoading, setActionLoading] = useState(false);
+
+  // Guard quick pass verification right on dashboard
+  const [verifyCode, setVerifyCode] = useState("");
+  const [verifyResult, setVerifyResult] = useState(null);
+  const [verifying, setVerifying] = useState(false);
+
+  const loadData = useCallback(async () => {
+    try {
+      const [profRes, visRes, parRes, bcRes] = await Promise.all([
+        apiFetch("/api/users/profile"),
+        apiFetch("/api/visitors?limit=100").catch(() => ({ visitors: [] })),
+        apiFetch("/api/parcels").catch(() => ({ parcels: [] })),
+        apiFetch("/api/broadcasts?limit=5").catch(() => ({ broadcasts: [] })),
+      ]);
+      setProfile(profRes.user);
+      setVisitors(visRes.visitors || []);
+      setParcels(parRes.parcels || []);
+      setBroadcasts(bcRes.broadcasts || []);
+    } catch (err) {
+      toast.error(err.message || "Failed to load dashboard");
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
 
   useEffect(() => {
-    const init = async () => {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const uid = sessionData?.session?.user?.id;
-      if (!uid) {
-        navigate("/", { replace: true });
-        return;
-      }
-      fetchVisitors();
+    loadData();
+    const channel = supabase
+      .channel("dashboard-live")
+      .on("postgres_changes", { event: "*", schema: "public", table: "visitors" }, loadData)
+      .on("postgres_changes", { event: "*", schema: "public", table: "parcels" }, loadData)
+      .on("postgres_changes", { event: "*", schema: "public", table: "broadcasts" }, loadData)
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
     };
-    init();
-  }, [navigate]);
+  }, [loadData]);
 
-  const fetchVisitors = async () => {
-    setLoadingVisitors(true);
+  const role = profile?.role || "resident";
+
+  const stats = useMemo(() => {
+    const pending = visitors.filter((v) => v.status === "pending").length;
+    const approved = visitors.filter((v) => v.status === "approved").length;
+    const inside = visitors.filter((v) => v.status === "checked_in").length;
+    const waitingParcels = parcels.filter((p) => p.status === "at_gate").length;
+    return { pending, approved, inside, waitingParcels, total: visitors.length };
+  }, [visitors, parcels]);
+
+  const urgentBroadcast = useMemo(() => {
+    const now = Date.now();
+    return broadcasts.find(
+      (b) => b.is_urgent && (!b.expires_at || new Date(b.expires_at).getTime() > now)
+    );
+  }, [broadcasts]);
+
+  const pendingList = useMemo(
+    () => visitors.filter((v) => v.status === "pending").slice(0, 4),
+    [visitors]
+  );
+
+  const waitingParcels = useMemo(
+    () => parcels.filter((p) => p.status === "at_gate").slice(0, 4),
+    [parcels]
+  );
+
+  const handleApprove = async (visitorId) => {
+    setActionLoading(true);
     try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const uid = sessionData?.session?.user?.id;
-      if (!uid) {
-        setVisitors([]);
-        setLoadingVisitors(false);
-        return;
-      }
-
-      const { data: userRow, error: userErr } = await supabase
-        .from("users")
-        .select("household_id")
-        .eq("id", uid)
-        .maybeSingle();
-
-      if (userErr) {
-        console.error("Dashboard: failed to load user", userErr);
-        setVisitors([]);
-        setLoadingVisitors(false);
-        return;
-      }
-
-      const hh = userRow?.household_id;
-      if (!hh) {
-        setVisitors([]);
-        setLoadingVisitors(false);
-        return;
-      }
-
-      const { data, error: vErr } = await supabase
-        .from("visitors")
-        .select("*")
-        .eq("host_household_id", hh)
-        .order("created_at", { ascending: false });
-
-      if (vErr) {
-        console.error("Dashboard visitors error", vErr);
-        setVisitors([]);
-      } else {
-        setVisitors(data || []);
-      }
-    } catch (err) {
-      console.error("Dashboard visitors error", err);
-      setVisitors([]);
-    } finally {
-      setLoadingVisitors(false);
-    }
-  };
-
-  const fetchProfile = async () => {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const uid = sessionData?.session?.user?.id;
-    if (!uid) return;
-    const { data, error } = await supabase
-      .from("users")
-      .select("*")
-      .eq("id", uid)
-      .maybeSingle();
-    if (error) console.error(error);
-    else setProfile(data);
-  };
-
-  const handleDeleteAccount = async () => {
-    const confirmed = confirm("Delete your account? This is irreversible.");
-    if (!confirmed) return;
-
-    try {
-      const API = import.meta.env.VITE_API_URL || "";
-      const resp = await fetch(`${API}/api/users/delete`, {
+      await apiFetch("/api/visitors/approve", {
         method: "POST",
-        credentials: "include",
+        body: JSON.stringify({ visitorId }),
       });
-
-      if (!resp.ok) throw new Error("Delete failed");
+      toast.success("Visitor approved");
+      loadData();
     } catch (err) {
-      console.error(err);
-      alert("Delete failed");
+      toast.error(err.message);
+    } finally {
+      setActionLoading(false);
     }
+  };
 
+  const handleDenyConfirm = async (visitorId, reason) => {
+    setActionLoading(true);
     try {
-      await supabase.auth.signOut({ scope: "global" });
+      await apiFetch("/api/visitors/deny", {
+        method: "POST",
+        body: JSON.stringify({ visitorId, reason }),
+      });
+      toast.info("Visitor entry denied");
+      setDenyTarget(null);
+      loadData();
     } catch (err) {
-      console.error("Logout failed:", err);
-    }
-    window.location.href = "/";
-  };
-
-  const getStatusColor = (status) => {
-    const s = String(status ?? "").toLowerCase();
-    switch (s) {
-      case "approved":
-        return "bg-green-100 text-green-800";
-      case "rejected":
-      case "denied":
-        return "bg-red-100 text-red-800";
-      case "pending":
-        return "bg-yellow-100 text-yellow-800";
-      case "checked_in":
-      case "checked-in":
-        return "bg-blue-100 text-blue-800";
-      case "checked_out":
-      case "checked-out":
-        return "bg-gray-100 text-gray-800";
-      default:
-        return "bg-gray-100 text-gray-800";
+      toast.error(err.message);
+    } finally {
+      setActionLoading(false);
     }
   };
 
-  const formatDeviceDate = (ts) => {
-    if (!ts) return "—";
-    const d = new Date(ts);
-    if (Number.isNaN(d.getTime())) return String(ts);
-    return new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(d);
+  const handleCollectParcel = async (parcelId) => {
+    try {
+      await apiFetch(`/api/parcels/${parcelId}/collect`, { method: "POST" });
+      toast.success("Parcel marked as collected");
+      loadData();
+    } catch (err) {
+      toast.error(err.message);
+    }
   };
+
+  const handleQuickVerify = async (e) => {
+    e.preventDefault();
+    const code = verifyCode.trim().toUpperCase();
+    if (!code) return;
+    setVerifying(true);
+    setVerifyResult(null);
+    try {
+      const res = await apiFetch(`/api/visitors/verify-code/${encodeURIComponent(code)}`);
+      setVerifyResult(res);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleQuickCheckIn = async () => {
+    if (!verifyResult) return;
+    try {
+      if (verifyResult.matchType === "visitor") {
+        await apiFetch("/api/visitors/checkin", {
+          method: "POST",
+          body: JSON.stringify({ visitorId: verifyResult.visitor.id }),
+        });
+        toast.success(`${verifyResult.visitor.name} checked in`);
+      } else if (verifyResult.matchType === "frequent_visitor") {
+        await apiFetch(`/api/frequent-visitors/${verifyResult.frequentVisitor.id}/checkin`, {
+          method: "POST",
+          body: JSON.stringify({ checkInNow: true }),
+        });
+        toast.success(`${verifyResult.frequentVisitor.name} checked in via Trusted Pass`);
+      }
+      setVerifyCode("");
+      setVerifyResult(null);
+      loadData();
+    } catch (err) {
+      toast.error(err.message);
+    }
+  };
+
+  const greetingName = profile?.display_name?.split(" ")[0] || "there";
+  const subtitle =
+    role === "guard"
+      ? "Live gate operations, pass verification, and walk-in monitoring."
+      : role === "admin"
+      ? "Community-wide visitor traffic, security alerts, and operations."
+      : profile?.household?.flat_no
+      ? `Unit ${profile.household.flat_no}${profile.household.block ? ` • ${profile.household.block}` : ""} — Real-time visitor & parcel activity.`
+      : "Real-time overview of your household visitors and passes.";
+
+  const actions = (
+    <>
+      <Link
+        to="/chat"
+        className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 shadow-xs transition"
+      >
+        <SparklesIcon className="w-4 h-4 text-indigo-600" />
+        AI Copilot
+      </Link>
+      {role !== "guard" ? (
+        <Link
+          to="/visitor"
+          className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 shadow-sm transition"
+        >
+          <PlusIcon className="w-4 h-4" />
+          New Visitor Pass
+        </Link>
+      ) : (
+        <Link
+          to="/guard-visitors"
+          className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 shadow-sm transition"
+        >
+          <DoorOpenIcon className="w-4 h-4" />
+          Open Gate Console
+        </Link>
+      )}
+    </>
+  );
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-slate-50 to-white">
-      <Navbar />
-
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        <div className="flex justify-between items-center mb-8">
-          <div>
-            <h1 className="text-3xl font-bold text-gray-900">Dashboard</h1>
-            <p className="text-gray-500 mt-1">
-              Overview of your visitors and activity
-            </p>
+    <AppShell title={`Welcome back, ${greetingName}`} subtitle={subtitle} actions={actions}>
+      {/* Urgent Broadcast Banner */}
+      {urgentBroadcast && (
+        <div className="mb-6 rounded-2xl border border-rose-200 bg-gradient-to-r from-rose-50 to-orange-50/70 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+          <div className="flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-600 text-white">
+              <AlertTriangleIcon className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-rose-700">
+                  Urgent Alert
+                </span>
+                <span className="text-xs text-rose-500">
+                  {formatRelativeTime(urgentBroadcast.created_at)}
+                </span>
+              </div>
+              <h3 className="text-sm font-bold text-slate-900">{urgentBroadcast.title}</h3>
+              <p className="text-sm text-slate-700 mt-0.5 line-clamp-2">{urgentBroadcast.message}</p>
+            </div>
           </div>
-
-          <button
-            className="bg-white border border-gray-300 text-gray-700 px-4 py-2 rounded-lg hover:bg-gray-50 font-medium transition-colors shadow-sm"
-            onClick={() => {
-              fetchProfile();
-              setShowProfile(true);
-            }}
+          <Link
+            to="/broadcasts"
+            className="shrink-0 rounded-xl bg-white border border-rose-200 px-3.5 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 transition self-start sm:self-center"
           >
-            Manage Profile
-          </button>
-        </div>
-
-        <section>
-          <h2 className="text-lg font-semibold text-slate-900 mb-4">
-            Recent Visitors
-          </h2>
-
-          {loadingVisitors ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {Array.from({ length: 6 }).map((_, i) => (
-                <div
-                  key={i}
-                  className="bg-white rounded-xl shadow-sm border border-slate-200 p-5"
-                >
-                  <div className="animate-pulse">
-                    <div className="flex justify-between items-start gap-3">
-                      <div className="h-4 w-36 bg-slate-100 rounded" />
-                      <div className="h-5 w-20 bg-slate-100 rounded-full" />
-                    </div>
-                    <div className="mt-3 h-3 w-2/3 bg-slate-100 rounded" />
-                    <div className="mt-5 h-px bg-slate-100" />
-                    <div className="mt-3 h-3 w-28 bg-slate-100 rounded" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : visitors.length === 0 ? (
-            <div className="bg-white rounded-xl shadow-sm p-8 text-center border border-slate-200">
-              <p className="text-slate-600">No visitors found.</p>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {visitors.map((v) => (
-                <div
-                  key={v.id}
-                  className="bg-white rounded-xl shadow-sm hover:shadow-md transition-shadow border border-gray-100 p-5"
-                >
-                  <div className="flex justify-between items-start mb-4">
-                    <div>
-                      <h3 className="font-semibold text-gray-900">{v.name}</h3>
-                      <p className="text-sm text-gray-500">{v.purpose}</p>
-                    </div>
-                    <span
-                      className={`px-2 py-1 rounded-full text-xs font-semibold ${getStatusColor(
-                        v.status
-                      )}`}
-                    >
-                      {String(v.status ?? "").replace(/[_-]/g, " ")}
-                    </span>
-                  </div>
-                  <div className="text-xs text-gray-400 border-t border-gray-50 pt-3 flex justify-between">
-                    <span>{formatDeviceDate(v.created_at)}</span>
-                    <span>{v.phone}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      </main>
-
-      {/* UPDATED PROFILE MODAL */}
-      {showProfile && profile && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          
-          {/* Overlay */}
-          <div
-            className="absolute inset-0 bg-black/30 backdrop-blur-sm"
-            onClick={() => setShowProfile(false)}
-          />
-
-          {/* Modal */}
-          <div className="relative bg-white rounded-2xl shadow-xl max-w-lg w-full p-6 z-10">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="text-lg font-semibold text-gray-900">
-                Your Profile
-              </h3>
-              <button
-                onClick={() => setShowProfile(false)}
-                className="text-gray-400 hover:text-gray-600 text-2xl"
-              >
-                &times;
-              </button>
-            </div>
-
-            <Profile />
-
-            <div className="mt-6 flex justify-end gap-3">
-              <button
-                onClick={handleDeleteAccount}
-                className="px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700"
-              >
-                Delete Account
-              </button>
-
-              <button
-                onClick={() => setShowProfile(false)}
-                className="px-4 py-2 border border-gray-300 rounded-lg hover:bg-gray-50"
-              >
-                Close
-              </button>
-            </div>
-          </div>
-
+            View Notices
+          </Link>
         </div>
       )}
-    </div>
+
+      {/* KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+          <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Pending Approval
+          </p>
+          <p className="mt-2 text-3xl font-bold tabular-nums text-amber-600">{stats.pending}</p>
+          <p className="mt-1 text-xs text-slate-500">Awaiting host decision</p>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+          <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Approved Passes
+          </p>
+          <p className="mt-2 text-3xl font-bold tabular-nums text-emerald-600">{stats.approved}</p>
+          <p className="mt-1 text-xs text-slate-500">Ready for gate check-in</p>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+          <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Currently Inside
+          </p>
+          <p className="mt-2 text-3xl font-bold tabular-nums text-sky-600">{stats.inside}</p>
+          <p className="mt-1 text-xs text-slate-500">Active on premises</p>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+          <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Parcels at Gate
+          </p>
+          <p className="mt-2 text-3xl font-bold tabular-nums text-indigo-600">
+            {stats.waitingParcels}
+          </p>
+          <p className="mt-1 text-xs text-slate-500">Waiting for pickup</p>
+        </div>
+      </div>
+
+      {/* Guard Quick Code Verify Bar */}
+      {(role === "guard" || role === "admin") && (
+        <div className="mb-8 rounded-2xl border border-indigo-200/80 bg-gradient-to-br from-slate-900 to-indigo-950 p-5 text-white shadow-md">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div>
+              <div className="flex items-center gap-2 text-indigo-300 text-xs font-semibold uppercase tracking-wider">
+                <QrCodeIcon className="w-4 h-4" />
+                Quick Gate Pass Verification
+              </div>
+              <p className="text-sm text-slate-300 mt-1">
+                Enter a visitor or trusted 6-character pass code to verify and check in immediately.
+              </p>
+            </div>
+            <form onSubmit={handleQuickVerify} className="flex gap-2 w-full md:w-auto">
+              <div className="relative flex-1 md:w-56">
+                <SearchIcon className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={verifyCode}
+                  onChange={(e) => setVerifyCode(e.target.value.toUpperCase())}
+                  placeholder="e.g. A7K9M2"
+                  maxLength={8}
+                  className="w-full rounded-xl bg-white/10 border border-white/20 pl-9 pr-3 py-2.5 text-sm font-mono uppercase tracking-wider text-white placeholder:text-slate-400 outline-none focus:border-indigo-400 focus:bg-white/15"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={verifying || !verifyCode.trim()}
+                className="rounded-xl bg-indigo-500 hover:bg-indigo-400 px-4 py-2.5 text-sm font-semibold text-white transition disabled:opacity-50"
+              >
+                {verifying ? "Checking..." : "Verify"}
+              </button>
+            </form>
+          </div>
+
+          {verifyResult && (
+            <div className="mt-4 rounded-xl bg-white/10 border border-white/15 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              {verifyResult.matchType === "visitor" ? (
+                <>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-white">{verifyResult.visitor.name}</span>
+                      <StatusBadge status={verifyResult.visitor.status} />
+                    </div>
+                    <p className="text-xs text-slate-300 mt-1">
+                      Flat {verifyResult.visitor.host_household?.flat_no || "—"} •{" "}
+                      {verifyResult.visitor.purpose || "Visit"}
+                    </p>
+                  </div>
+                  {verifyResult.visitor.status === "approved" && (
+                    <button
+                      type="button"
+                      onClick={handleQuickCheckIn}
+                      className="rounded-xl bg-emerald-500 hover:bg-emerald-400 px-4 py-2 text-xs font-bold text-slate-950 transition"
+                    >
+                      Check In Now
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-white">
+                        {verifyResult.frequentVisitor.name}
+                      </span>
+                      <span className="rounded-full bg-emerald-500/20 text-emerald-200 px-2 py-0.5 text-[11px] font-semibold">
+                        Trusted Pass
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-300 mt-1">
+                      Flat {verifyResult.frequentVisitor.household?.flat_no || "—"} •{" "}
+                      {verifyResult.frequentVisitor.purpose}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleQuickCheckIn}
+                    className="rounded-xl bg-emerald-500 hover:bg-emerald-400 px-4 py-2 text-xs font-bold text-slate-950 transition"
+                  >
+                    Direct Check In
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* Left 2 Columns: Pending Actions + Recent Visitors */}
+        <div className="lg:col-span-2 space-y-6">
+          {pendingList.length > 0 && (
+            <section className="rounded-2xl border border-amber-200/80 bg-white p-5 shadow-xs">
+              <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center gap-2">
+                  <span className="h-2.5 w-2.5 rounded-full bg-amber-500 animate-pulse" />
+                  <h2 className="text-base font-bold text-slate-900">Needs Your Approval</h2>
+                </div>
+                <Link
+                  to={role === "guard" ? "/guard-visitors" : "/resident-visitors"}
+                  className="text-xs font-semibold text-indigo-600 hover:underline"
+                >
+                  View all
+                </Link>
+              </div>
+              <div className="space-y-3">
+                {pendingList.map((v) => (
+                  <div
+                    key={v.id}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/60 p-3.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-sm text-slate-900">{v.name}</span>
+                        <VisitorTypeBadge type={v.visitor_type} />
+                        {v.host_household?.flat_no && (
+                          <span className="rounded bg-white border border-slate-200 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-700">
+                            {v.host_household.flat_no}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-500 mt-1">
+                        {v.purpose || "Visit"} • {formatRelativeTime(v.created_at)}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={actionLoading}
+                        onClick={() => handleApprove(v.id)}
+                        className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white transition"
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        disabled={actionLoading}
+                        onClick={() => setDenyTarget(v)}
+                        className="rounded-lg border border-rose-200 bg-white hover:bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 transition"
+                      >
+                        Deny
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-base font-bold text-slate-900">Recent Visitors</h2>
+              <Link
+                to={role === "guard" ? "/guard-visitors" : "/resident-visitors"}
+                className="text-xs font-semibold text-indigo-600 hover:underline"
+              >
+                Manage all
+              </Link>
+            </div>
+
+            {loading ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <div key={i} className="h-28 rounded-xl bg-slate-100 animate-pulse" />
+                ))}
+              </div>
+            ) : visitors.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-200 p-8 text-center">
+                <UserPlusIcon className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+                <p className="text-sm font-medium text-slate-700">No visitors recorded yet</p>
+                <p className="text-xs text-slate-500 mt-1">
+                  {role === "guard"
+                    ? "Walk-ins and pre-approved passes will appear here."
+                    : "Create your first digital visitor pass to get started."}
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {visitors.slice(0, 6).map((v) => (
+                  <div
+                    key={v.id}
+                    onClick={() => setDetailVisitor(v)}
+                    className="cursor-pointer rounded-xl border border-slate-200/80 bg-white p-4 hover:border-indigo-300 hover:shadow-sm transition"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <h3 className="font-semibold text-sm text-slate-900 truncate">{v.name}</h3>
+                        <p className="text-xs text-slate-500 truncate mt-0.5">
+                          {v.purpose || "Visit"}
+                        </p>
+                      </div>
+                      <StatusBadge status={v.status} />
+                    </div>
+
+                    <div className="mt-3 pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
+                      <span className="text-slate-400">{formatDateTime(v.created_at)}</span>
+                      {v.pass_code && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPassVisitor(v);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 font-mono font-semibold text-indigo-700 hover:bg-indigo-100"
+                        >
+                          <QrCodeIcon className="w-3 h-3" />
+                          {v.pass_code}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* Right Column: Parcels, Quick Links & Announcements */}
+        <div className="space-y-6">
+          <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <PackageIcon className="w-4 h-4 text-indigo-600" />
+                <h2 className="text-sm font-bold text-slate-900">Parcels at Gate</h2>
+              </div>
+              <Link to="/parcels" className="text-xs font-semibold text-indigo-600 hover:underline">
+                View all
+              </Link>
+            </div>
+            {waitingParcels.length === 0 ? (
+              <p className="text-xs text-slate-500 py-3">No uncollected parcels at the gate.</p>
+            ) : (
+              <div className="space-y-2.5">
+                {waitingParcels.map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between gap-2 rounded-xl bg-slate-50 p-3 border border-slate-100"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-900 truncate">
+                        {p.carrier} {p.household?.flat_no ? `• ${p.household.flat_no}` : ""}
+                      </p>
+                      <p className="text-[11px] text-slate-500 truncate">
+                        {p.recipient_name || "Resident"} • {formatRelativeTime(p.created_at)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCollectParcel(p.id)}
+                      className="shrink-0 rounded-lg bg-white border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-200 transition"
+                    >
+                      Collected
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <MegaphoneIcon className="w-4 h-4 text-indigo-600" />
+                <h2 className="text-sm font-bold text-slate-900">Community Notices</h2>
+              </div>
+              <Link to="/broadcasts" className="text-xs font-semibold text-indigo-600 hover:underline">
+                All notices
+              </Link>
+            </div>
+            {broadcasts.length === 0 ? (
+              <p className="text-xs text-slate-500 py-3">No recent community broadcasts.</p>
+            ) : (
+              <div className="space-y-3">
+                {broadcasts.slice(0, 3).map((b) => (
+                  <div key={b.id} className="border-b border-slate-100 last:border-0 pb-3 last:pb-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-slate-900 truncate">{b.title}</p>
+                      {b.is_urgent && (
+                        <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-700">
+                          Urgent
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-500 line-clamp-2 mt-0.5">{b.message}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <Link
+            to="/trusted-passes"
+            className="flex items-center justify-between rounded-2xl border border-indigo-100 bg-indigo-50/60 p-4 hover:bg-indigo-50 transition"
+          >
+            <div className="flex items-center gap-3">
+              <BadgeCheckIcon className="w-5 h-5 text-indigo-600" />
+              <div>
+                <p className="text-sm font-semibold text-slate-900">Trusted Passes</p>
+                <p className="text-xs text-slate-500">Daily help, drivers & regular guests</p>
+              </div>
+            </div>
+            <span className="text-xs font-bold text-indigo-600">Manage →</span>
+          </Link>
+
+          <Link
+            to="/incidents"
+            className="flex items-center justify-between rounded-2xl border border-rose-200 bg-rose-50/60 p-4 hover:bg-rose-50 transition"
+          >
+            <div className="flex items-center gap-3">
+              <SirenIcon className="w-5 h-5 text-rose-600" />
+              <div>
+                <p className="text-sm font-semibold text-slate-900">SOS & Security Desk</p>
+                <p className="text-xs text-slate-500">Emergency dispatch & incident reports</p>
+              </div>
+            </div>
+            <span className="text-xs font-bold text-rose-600">Open →</span>
+          </Link>
+        </div>
+      </div>
+
+      <PassCardModal visitor={passVisitor} onClose={() => setPassVisitor(null)} />
+      <VisitorDetailModal
+        visitor={detailVisitor}
+        onClose={() => setDetailVisitor(null)}
+        onShowPass={(v) => {
+          setDetailVisitor(null);
+          setPassVisitor(v);
+        }}
+      />
+      <DenyModal
+        visitor={denyTarget}
+        onClose={() => setDenyTarget(null)}
+        onConfirm={handleDenyConfirm}
+        loading={actionLoading}
+      />
+    </AppShell>
   );
 }

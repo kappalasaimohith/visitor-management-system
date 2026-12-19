@@ -1,200 +1,285 @@
-import { useState, useEffect } from "react";
-import { supabase } from "../supabaseClient";
-import Navbar from "../components/Navbar";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import AppShell from "../components/AppShell";
+import { apiFetch, formatDate, formatDateTime } from "../utils/api";
+import { getUserProfile, supabase } from "../supabaseClient";
+import { useToast } from "../components/ToastContext";
+import { MegaphoneIcon, TrashIcon } from "../components/Icons";
+
+const CATEGORIES = [
+  { value: "all", label: "All" },
+  { value: "emergency", label: "Emergency" },
+  { value: "security", label: "Security" },
+  { value: "maintenance", label: "Maintenance" },
+  { value: "general", label: "General" },
+];
 
 export default function Broadcasts() {
+  const { toast, confirm } = useToast();
   const [broadcasts, setBroadcasts] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [posting, setPosting] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [catFilter, setCatFilter] = useState("all");
 
-  useEffect(() => {
-    fetchBroadcasts();
-    checkAdminRole();
-    const sub = supabase
-      .channel("broadcasts-changes")
-      .on("postgres_changes", { event: "*", schema: "public", table: "broadcasts" }, () => {
-        fetchBroadcasts();
-      })
-      .subscribe();
-    return () => {
-      supabase.removeChannel(sub);
-    };
-  }, []);
+  const [form, setForm] = useState({
+    title: "",
+    message: "",
+    category: "general",
+    expires_at: "",
+    is_urgent: false,
+  });
 
-  const checkAdminRole = async () => {
-    const sessionResp = await supabase.auth.getSession();
-    const token = sessionResp?.data?.session?.access_token;
-    if (!token) return;
-
+  const load = useCallback(async () => {
     try {
-      const API = import.meta.env.VITE_API_URL || '';
-      const resp = await fetch(`${API}/api/users/profile`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await resp.json();
-      if (resp.ok) setIsAdmin(data.user?.role === 'admin');
-    } catch (err) { console.error(err); }
-  };
-
-  const fetchBroadcasts = async () => {
-    setLoading(true);
-    try {
-      const sessionResp = await supabase.auth.getSession();
-      const token = sessionResp?.data?.session?.access_token;
-      if (!token) return;
-
-      const API = import.meta.env.VITE_API_URL || '';
-      const resp = await fetch(`${API}/api/broadcasts`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await resp.json();
-      if (resp.ok) setBroadcasts(data.broadcasts || []);
+      const [p, res] = await Promise.all([
+        getUserProfile(),
+        apiFetch("/api/broadcasts?limit=50"),
+      ]);
+      setIsAdmin(p?.role === "admin");
+      setBroadcasts(res.broadcasts || []);
     } catch (err) {
-      console.error(err);
+      toast.error(err.message || "Failed to load announcements");
     } finally {
       setLoading(false);
     }
-  };
+  }, [toast]);
 
-  const formatDeviceDate = (ts) => {
-    if (!ts) return "—";
-    const d = new Date(ts);
-    if (Number.isNaN(d.getTime())) return String(ts);
-    return new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(d);
-  };
+  useEffect(() => {
+    load();
+    const sub = supabase
+      .channel("broadcasts-live")
+      .on("postgres_changes", { event: "*", schema: "public", table: "broadcasts" }, load)
+      .subscribe();
+    return () => supabase.removeChannel(sub);
+  }, [load]);
 
-  const sendBroadcast = async (e) => {
+  const filtered = useMemo(() => {
+    if (catFilter === "all") return broadcasts;
+    return broadcasts.filter((b) => (b.category || "general") === catFilter);
+  }, [broadcasts, catFilter]);
+
+  const handleCreate = async (e) => {
     e.preventDefault();
-    setLoading(true);
-
-    const formData = new FormData(e.target);
-    const title = formData.get('title');
-    const message = formData.get('message');
-    const isUrgent = formData.get('isUrgent') === 'on';
-
+    if (!form.title.trim() || !form.message.trim()) return;
+    setPosting(true);
     try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData?.session?.access_token;
-      if (!token) return;
-
-      const API = import.meta.env.VITE_API_URL || '';
-      const resp = await fetch(`${API}/api/broadcasts`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({ title, message, is_urgent: isUrgent })
+      await apiFetch("/api/broadcasts", {
+        method: "POST",
+        body: JSON.stringify({
+          ...form,
+          expires_at: form.expires_at ? new Date(form.expires_at).toISOString() : null,
+        }),
       });
-
-      if (resp.ok) {
-        alert('Broadcast sent!');
-        e.target.reset();
-        fetchBroadcasts();
-      } else {
-        alert('Failed to send broadcast');
-      }
+      toast.success("Announcement published to all residents & guards");
+      setForm({ title: "", message: "", category: "general", expires_at: "", is_urgent: false });
+      load();
     } catch (err) {
-      console.error(err);
-      alert('Network error');
+      toast.error(err.message);
     } finally {
-      setLoading(false);
+      setPosting(false);
+    }
+  };
+
+  const handleDelete = async (id) => {
+    const ok = await confirm({
+      title: "Delete Announcement?",
+      message: "Remove this announcement for all community members?",
+      confirmText: "Delete",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await apiFetch(`/api/broadcasts/${id}`, { method: "DELETE" });
+      toast.success("Announcement deleted");
+      load();
+    } catch (err) {
+      toast.error(err.message);
     }
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-slate-50 to-white">
-      <Navbar />
-      <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        <div className="flex items-end justify-between gap-4 mb-6">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Announcements</h1>
-            <p className="text-sm text-slate-500 mt-1">Community updates and urgent notices.</p>
-          </div>
-        </div>
-
+    <AppShell
+      title="Community Announcements"
+      subtitle="Official society updates, security bulletins, and maintenance schedules."
+    >
+      <div className="max-w-4xl space-y-6">
         {isAdmin && (
-          <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 mb-8">
-            <h2 className="text-lg font-semibold text-gray-900 mb-4">Post Announcement</h2>
-            <form onSubmit={sendBroadcast} className="space-y-4">
-              <div>
-                <input
-                  name="title"
-                  placeholder="Title"
-                  className="w-full border border-gray-300 rounded-lg px-4 py-2 focus:ring-2 focus:ring-blue-100 focus:border-blue-500"
-                  required
-                />
-              </div>
-              <div>
-                <textarea
-                  name="message"
-                  placeholder="Write your message here..."
-                  className="w-full border border-gray-300 rounded-lg px-4 py-2 h-24 focus:ring-2 focus:ring-blue-100 focus:border-blue-500"
-                  required
-                />
-              </div>
-              <div className="flex items-center justify-between">
-                <label className="flex items-center text-sm text-gray-700">
-                  <input type="checkbox" name="isUrgent" className="mr-2 h-4 w-4 text-red-600 focus:ring-red-500 rounded" />
-                  Mark as Urgent
-                </label>
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="bg-blue-600 text-white px-6 py-2 rounded-lg hover:bg-blue-700 transition shadow-sm font-medium disabled:opacity-50"
-                >
-                  {loading ? 'Posting...' : 'Post'}
-                </button>
-              </div>
-            </form>
-          </div>
-        )}
+          <form
+            onSubmit={handleCreate}
+            className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs space-y-4"
+          >
+            <h2 className="text-base font-bold text-slate-900">Publish New Broadcast</h2>
 
-        {loading ? (
-          <div className="space-y-4">
-            {Array.from({ length: 4 }).map((_, i) => (
-              <div key={i} className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
-                <div className="animate-pulse">
-                  <div className="h-4 w-48 bg-slate-100 rounded" />
-                  <div className="mt-3 h-3 w-full bg-slate-100 rounded" />
-                  <div className="mt-2 h-3 w-5/6 bg-slate-100 rounded" />
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                  Title *
+                </label>
+                <input
+                  value={form.title}
+                  onChange={(e) => setForm((f) => ({ ...f, title: e.target.value }))}
+                  placeholder="e.g. Scheduled Elevator Maintenance"
+                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm outline-none focus:border-indigo-400"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                  Category
+                </label>
+                <select
+                  value={form.category}
+                  onChange={(e) => setForm((f) => ({ ...f, category: e.target.value }))}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none"
+                >
+                  <option value="general">General</option>
+                  <option value="maintenance">Maintenance</option>
+                  <option value="security">Security</option>
+                  <option value="emergency">Emergency</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                Message *
+              </label>
+              <textarea
+                rows={3}
+                value={form.message}
+                onChange={(e) => setForm((f) => ({ ...f, message: e.target.value }))}
+                placeholder="Write clear instructions or announcement details..."
+                className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-indigo-400"
+                required
+              />
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.is_urgent}
+                    onChange={(e) => setForm((f) => ({ ...f, is_urgent: e.target.checked }))}
+                    className="h-4 w-4 rounded border-slate-300 text-rose-600"
+                  />
+                  Mark as Urgent Banner
+                </label>
+                <div className="flex items-center gap-2 text-xs text-slate-500">
+                  <span>Expires (optional):</span>
+                  <input
+                    type="datetime-local"
+                    value={form.expires_at}
+                    onChange={(e) => setForm((f) => ({ ...f, expires_at: e.target.value }))}
+                    className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs"
+                  />
                 </div>
               </div>
+
+              <button
+                type="submit"
+                disabled={posting}
+                className="rounded-xl bg-indigo-600 px-5 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {posting ? "Publishing..." : "Publish Broadcast"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* Filter pills */}
+        <div className="flex flex-wrap gap-1.5">
+          {CATEGORIES.map((c) => (
+            <button
+              key={c.value}
+              type="button"
+              onClick={() => setCatFilter(c.value)}
+              className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+                catFilter === c.value
+                  ? "bg-slate-900 text-white"
+                  : "bg-white border border-slate-200 text-slate-600 hover:bg-slate-50"
+              }`}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+
+        {loading ? (
+          <div className="space-y-3">
+            {Array.from({ length: 3 }).map((_, i) => (
+              <div key={i} className="h-28 rounded-2xl border border-slate-200 bg-white animate-pulse" />
             ))}
           </div>
-        ) : broadcasts.length === 0 ? (
-          <div className="text-center py-10 text-slate-500 bg-white rounded-2xl border border-slate-200">
-            No announcements yet.
+        ) : filtered.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-slate-200 bg-white p-12 text-center">
+            <MegaphoneIcon className="w-10 h-10 text-slate-300 mx-auto mb-3" />
+            <p className="text-base font-semibold text-slate-800">No announcements yet</p>
+            <p className="text-sm text-slate-500 mt-1">Updates from management will appear here.</p>
           </div>
         ) : (
           <div className="space-y-4">
-            {broadcasts.map((b) => (
-              <div
-                key={b.id}
-                className={`bg-white rounded-2xl shadow-sm border p-5 ${b.is_urgent ? "border-rose-200 bg-rose-50/30" : "border-slate-200"
-                  }`}
-              >
-                <div className="flex justify-between items-start gap-4 mb-2">
-                  <h3 className={`font-semibold text-lg ${b.is_urgent ? "text-rose-700" : "text-slate-900"}`}>
-                    {b.title}
-                  </h3>
-                  <span className="text-xs text-slate-400 shrink-0">
-                    {formatDeviceDate(b.created_at)}
-                  </span>
+            {filtered.map((b) => {
+              const expired = b.expires_at && new Date(b.expires_at).getTime() < Date.now();
+              return (
+                <div
+                  key={b.id}
+                  className={`rounded-2xl border p-5 shadow-xs ${
+                    b.is_urgent
+                      ? "border-rose-200 bg-rose-50/40"
+                      : "border-slate-200 bg-white"
+                  } ${expired ? "opacity-65" : ""}`}
+                >
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2 mb-1.5">
+                        {b.is_urgent && (
+                          <span className="rounded-full bg-rose-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
+                            Urgent
+                          </span>
+                        )}
+                        <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold capitalize text-slate-700">
+                          {b.category || "general"}
+                        </span>
+                        {expired && (
+                          <span className="rounded-md bg-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                            Expired
+                          </span>
+                        )}
+                      </div>
+                      <h3 className="text-base font-bold text-slate-900">{b.title}</h3>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs text-slate-400">{formatDate(b.created_at)}</span>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(b.id)}
+                          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          title="Delete broadcast"
+                        >
+                          <TrashIcon className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <p className="mt-2 text-sm text-slate-700 whitespace-pre-wrap leading-relaxed">
+                    {b.message}
+                  </p>
+
+                  <div className="mt-3 pt-3 border-t border-slate-100/80 flex justify-between text-xs text-slate-400">
+                    <span>Posted by {b.created_by_name || "Admin"}</span>
+                    {b.expires_at && <span>Expires {formatDateTime(b.expires_at)}</span>}
+                  </div>
                 </div>
-
-                {b.is_urgent && (
-                  <span className="inline-flex items-center rounded-full bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 ring-1 ring-rose-200 mb-3">
-                    Urgent
-                  </span>
-                )}
-
-                <p className="text-slate-700 leading-relaxed whitespace-pre-wrap">{b.message}</p>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
-    </div>
+    </AppShell>
   );
 }

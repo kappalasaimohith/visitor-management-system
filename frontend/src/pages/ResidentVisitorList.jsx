@@ -1,422 +1,531 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+import AppShell from "../components/AppShell";
+import { apiFetch, formatDateTime } from "../utils/api";
 import { supabase } from "../supabaseClient";
-import Navbar from "../components/Navbar";
+import { useToast } from "../components/ToastContext";
+import { StatusBadge, VisitorTypeBadge } from "../components/StatusBadge";
+import PassCardModal from "../components/PassCardModal";
+import VisitorDetailModal from "../components/VisitorDetailModal";
+import VisitorEditModal from "../components/VisitorEditModal";
+import DenyModal from "../components/DenyModal";
+import { EditIcon, PlusIcon, QrCodeIcon, RefreshIcon, SearchIcon, TrashIcon } from "../components/Icons";
+
+const STATUS_TABS = [
+  { key: "all", label: "All" },
+  { key: "pending", label: "Pending" },
+  { key: "approved", label: "Approved" },
+  { key: "checked_in", label: "Inside" },
+  { key: "checked_out", label: "Checked Out" },
+  { key: "denied", label: "Denied" },
+];
 
 export default function ResidentVisitorList() {
+  const { toast, confirm } = useToast();
   const [visitors, setVisitors] = useState([]);
-  const [householdId, setHouseholdId] = useState(null);
-
-  // UX state
   const [loading, setLoading] = useState(true);
-  const [errorMsg, setErrorMsg] = useState("");
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [typeFilter, setTypeFilter] = useState("all");
+  const [viewMode, setViewMode] = useState("cards");
 
-  // track current household for realtime refresh
-  const householdIdRef = useRef(null);
+  const [passVisitor, setPassVisitor] = useState(null);
+  const [detailVisitor, setDetailVisitor] = useState(null);
+  const [editVisitor, setEditVisitor] = useState(null);
+  const [denyTarget, setDenyTarget] = useState(null);
+  const [busyId, setBusyId] = useState(null);
 
-  // fetch visitors for a given household (frontend Supabase, filtered)
-  const fetchVisitors = async (hhId) => {
-    if (!hhId) return;
-    setLoading(true);
-    setErrorMsg("");
-
-    const { data, error } = await supabase
-      .from("visitors")
-      .select("*")
-      .eq("host_household_id", hhId)
-      .order("created_at", { ascending: false });
-
-    if (error) {
-      console.error(error);
-      setErrorMsg("Could not load visitors. Please try again.");
-      setVisitors([]);
-    } else {
-      setVisitors(data ?? []);
+  const fetchVisitors = useCallback(async () => {
+    try {
+      const res = await apiFetch("/api/visitors?limit=250");
+      setVisitors(res.visitors || []);
+    } catch (err) {
+      toast.error(err.message || "Failed to load visitors");
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
-  };
+  }, [toast]);
 
   useEffect(() => {
-    const init = async () => {
-      setLoading(true);
-      setErrorMsg("");
-
-      // get current auth user
-      const { data: sessionData } = await supabase.auth.getSession();
-      const uid = sessionData?.session?.user?.id;
-      if (!uid) {
-        setLoading(false);
-        setErrorMsg("You’re not signed in.");
-        return;
-      }
-
-      // load user row to get household_id
-      const { data: userRow, error } = await supabase
-        .from("users")
-        .select("household_id")
-        .eq("id", uid)
-        .maybeSingle();
-
-      if (error) {
-        console.error(error);
-        setLoading(false);
-        setErrorMsg("Could not load your profile.");
-        return;
-      }
-
-      const hh = userRow?.household_id ?? null;
-      setHouseholdId(hh);
-      householdIdRef.current = hh;
-
-      if (hh) {
-        await fetchVisitors(hh);
-      } else {
-        setLoading(false);
-        setErrorMsg("No household is linked to your account.");
-      }
-    };
-
-    init();
-
-    // realtime refresh for this household
+    fetchVisitors();
     const sub = supabase
-      .channel("visitors-changes")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "visitors" },
-        () => {
-          const hh = householdIdRef.current;
-          if (hh) fetchVisitors(hh);
-        }
-      )
+      .channel("resident-visitors-live")
+      .on("postgres_changes", { event: "*", schema: "public", table: "visitors" }, fetchVisitors)
       .subscribe();
-
     return () => {
       supabase.removeChannel(sub);
     };
-  }, []);
+  }, [fetchVisitors]);
 
-  // keep ref in sync
-  useEffect(() => {
-    householdIdRef.current = householdId;
-  }, [householdId]);
-
-  const deleteVisitor = async (visitorId) => {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData?.session?.access_token;
-    if (!token) return alert("Not authenticated");
-
-    if (!confirm("Are you sure you want to delete this visitor?")) return;
-
-    try {
-      const API = import.meta.env.VITE_API_URL || "";
-      const resp = await fetch(`${API}/api/visitors/delete`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ visitorId }),
-      });
-
-      if (!resp.ok) {
-        const data = await resp.json().catch(() => null);
-        const msg = data?.error || "Failed to delete";
-        alert(msg);
-        return;
-      }
-
-      const hh = householdIdRef.current;
-      if (hh) fetchVisitors(hh);
-    } catch (err) {
-      console.error(err);
-      alert("Network error");
-    }
-  };
-
-  const updateVisitorStatus = async (visitorId, status) => {
-    const { data: sessionData } = await supabase.auth.getSession();
-    const token = sessionData?.session?.access_token;
-    if (!token) return alert("Not authenticated");
-
-    const endpoint =
-      status === "approved" ? "/api/visitors/approve" : "/api/visitors/deny";
-    const body =
-      status === "approved"
-        ? { visitorId }
-        : { visitorId, reason: "Denied via app" };
-
-    try {
-      const API = import.meta.env.VITE_API_URL || "";
-      const resp = await fetch(`${API}${endpoint}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(body),
-      });
-      if (!resp.ok) return alert("Failed");
-      const hh = householdIdRef.current;
-      if (hh) fetchVisitors(hh);
-    } catch (err) {
-      console.error(err);
-      alert("Network error");
-    }
-  };
-
-  const getStatusColor = (status) => {
-    const s = String(status ?? "").toLowerCase();
-    switch (s) {
-      case "approved":
-        return "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200";
-      case "rejected":
-      case "denied":
-        return "bg-rose-50 text-rose-700 ring-1 ring-rose-200";
-      case "pending":
-        return "bg-amber-50 text-amber-800 ring-1 ring-amber-200";
-      case "checked_in":
-      case "checked-in":
-        return "bg-sky-50 text-sky-700 ring-1 ring-sky-200";
-      case "checked_out":
-      case "checked-out":
-        return "bg-slate-50 text-slate-700 ring-1 ring-slate-200";
-      default:
-        return "bg-slate-50 text-slate-700 ring-1 ring-slate-200";
-    }
-  };
-
-  const formatStatus = (status) =>
-    status ? String(status).replace(/[-_]/g, " ") : "unknown";
-
-  const formatDeviceDateTime = (ts) => {
-    if (!ts) return "—";
-    const d = new Date(ts);
-    if (Number.isNaN(d.getTime())) return String(ts);
-    return new Intl.DateTimeFormat(undefined, {
-      dateStyle: "medium",
-      timeStyle: "short",
-    }).format(d);
-  };
-
-  const filteredVisitors = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return (visitors ?? []).filter((v) => {
-      const matchesQuery =
-        !q ||
-        v?.name?.toLowerCase()?.includes(q) ||
-        v?.purpose?.toLowerCase()?.includes(q);
-      const statusLower = String(v?.status ?? "").toLowerCase();
-      const matchesStatus =
-        statusFilter === "all" || statusLower === statusFilter;
-      return matchesQuery && matchesStatus;
-    });
-  }, [visitors, query, statusFilter]);
-
-  const stats = useMemo(() => {
-    const counts = { total: visitors.length, pending: 0, approved: 0, denied: 0 };
+  const counts = useMemo(() => {
+    const map = { all: visitors.length };
     for (const v of visitors) {
-      const s = String(v?.status ?? "").toLowerCase();
-      if (s === "pending") counts.pending += 1;
-      else if (s === "approved") counts.approved += 1;
-      else if (s === "denied" || s === "rejected") counts.denied += 1;
+      map[v.status] = (map[v.status] || 0) + 1;
     }
-    return counts;
+    return map;
   }, [visitors]);
 
-  const handleRefresh = () => {
-    const hh = householdIdRef.current;
-    if (hh) fetchVisitors(hh);
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return visitors.filter((v) => {
+      if (statusFilter !== "all" && v.status !== statusFilter) return false;
+      if (typeFilter !== "all" && v.visitor_type !== typeFilter) return false;
+      if (!q) return true;
+      const hay = `${v.name} ${v.purpose || ""} ${v.pass_code || ""} ${v.vehicle_no || ""} ${v.company || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [visitors, query, statusFilter, typeFilter]);
+
+  const handleApprove = async (visitorId) => {
+    setBusyId(visitorId);
+    try {
+      await apiFetch("/api/visitors/approve", {
+        method: "POST",
+        body: JSON.stringify({ visitorId }),
+      });
+      toast.success("Visitor approved");
+      fetchVisitors();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDeny = async (visitorId, reason) => {
+    setBusyId(visitorId);
+    try {
+      await apiFetch("/api/visitors/deny", {
+        method: "POST",
+        body: JSON.stringify({ visitorId, reason }),
+      });
+      toast.info("Visitor denied");
+      setDenyTarget(null);
+      fetchVisitors();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCancel = async (visitor) => {
+    const ok = await confirm({
+      title: "Cancel Visitor Pass?",
+      message: `Cancel pass ${visitor.pass_code || ""} for ${visitor.name}? They will no longer be able to check in with it.`,
+      confirmText: "Cancel Pass",
+      danger: true,
+    });
+    if (!ok) return;
+
+    setBusyId(visitor.id);
+    try {
+      await apiFetch("/api/visitors/cancel", {
+        method: "POST",
+        body: JSON.stringify({ visitorId: visitor.id }),
+      });
+      toast.info("Pass cancelled");
+      fetchVisitors();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (visitor) => {
+    const ok = await confirm({
+      title: "Delete Visitor Entry?",
+      message: `Permanently remove ${visitor.name} from your visitor list?`,
+      confirmText: "Delete",
+      danger: true,
+    });
+    if (!ok) return;
+
+    setBusyId(visitor.id);
+    try {
+      await apiFetch("/api/visitors/delete", {
+        method: "POST",
+        body: JSON.stringify({ visitorId: visitor.id }),
+      });
+      toast.success("Visitor entry deleted");
+      fetchVisitors();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyId(null);
+    }
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-slate-50 to-white">
-      <Navbar />
+    <AppShell
+      title="My Visitors"
+      subtitle="Approve walk-ins, share digital gate passes, and review past visits."
+      actions={
+        <>
+          <button
+            type="button"
+            onClick={fetchVisitors}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <RefreshIcon className="w-4 h-4" />
+            Refresh
+          </button>
+          <Link
+            to="/visitor"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 shadow-sm"
+          >
+            <PlusIcon className="w-4 h-4" />
+            New Pass
+          </Link>
+        </>
+      }
+    >
+      {/* Filters Toolbar */}
+      <div className="mb-6 space-y-3">
+        <div className="flex flex-wrap gap-1.5">
+          {STATUS_TABS.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => setStatusFilter(t.key)}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+                statusFilter === t.key
+                  ? "bg-slate-900 text-white"
+                  : "bg-white border border-slate-200 text-slate-600 hover:bg-slate-50"
+              }`}
+            >
+              {t.label}
+              <span
+                className={`rounded-full px-1.5 py-0.2 text-[10px] tabular-nums ${
+                  statusFilter === t.key ? "bg-white/20 text-white" : "bg-slate-100 text-slate-600"
+                }`}
+              >
+                {counts[t.key] || 0}
+              </span>
+            </button>
+          ))}
+        </div>
 
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between mb-6">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-              My Visitors
-            </h1>
-            <p className="text-sm text-slate-500 mt-1">
-              Search, filter by status, and manage approvals.
-            </p>
-          </div>
-
-          <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
-            <div className="flex items-center gap-2">
+        <div className="flex flex-col sm:flex-row gap-3 sm:items-center justify-between">
+          <div className="flex flex-1 gap-2 max-w-xl">
+            <div className="relative flex-1">
+              <SearchIcon className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search name or purpose…"
-                className="w-full sm:w-64 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 shadow-sm outline-none focus:border-slate-300 focus:ring-4 focus:ring-slate-100"
+                placeholder="Search name, purpose, pass code, vehicle..."
+                className="w-full rounded-xl border border-slate-200 bg-white pl-9 pr-4 py-2 text-sm outline-none focus:border-indigo-400 focus:ring-4 focus:ring-indigo-50"
               />
-              <select
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 shadow-sm outline-none focus:border-slate-300 focus:ring-4 focus:ring-slate-100"
-                aria-label="Filter by status"
-              >
-                <option value="all">All</option>
-                <option value="pending">Pending</option>
-                <option value="approved">Approved</option>
-                <option value="denied">Denied</option>
-                <option value="checked_in">Checked-in</option>
-                <option value="checked_out">Checked-out</option>
-              </select>
             </div>
-
-            <button
-              onClick={handleRefresh}
-              className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 shadow-sm hover:bg-slate-50 active:bg-slate-100"
+            <select
+              value={typeFilter}
+              onChange={(e) => setTypeFilter(e.target.value)}
+              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-indigo-400"
             >
-              Refresh
+              <option value="all">All Types</option>
+              <option value="guest">Guest</option>
+              <option value="delivery">Delivery</option>
+              <option value="cab">Cab</option>
+              <option value="service">Service</option>
+              <option value="contractor">Contractor</option>
+            </select>
+          </div>
+
+          <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 self-start">
+            <button
+              type="button"
+              onClick={() => setViewMode("cards")}
+              className={`rounded-lg px-3 py-1 text-xs font-semibold transition ${
+                viewMode === "cards" ? "bg-slate-900 text-white" : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Cards
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("table")}
+              className={`rounded-lg px-3 py-1 text-xs font-semibold transition ${
+                viewMode === "table" ? "bg-slate-900 text-white" : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Table
             </button>
           </div>
         </div>
+      </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-6">
-          <div className="flex flex-wrap gap-2">
-            <span className="inline-flex items-center rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700">
-              Total: {stats.total}
-            </span>
-            <span className="inline-flex items-center rounded-full bg-amber-50 px-3 py-1 text-xs font-medium text-amber-800 ring-1 ring-amber-200">
-              Pending: {stats.pending}
-            </span>
-            <span className="inline-flex items-center rounded-full bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700 ring-1 ring-emerald-200">
-              Approved: {stats.approved}
-            </span>
-            <span className="inline-flex items-center rounded-full bg-rose-50 px-3 py-1 text-xs font-medium text-rose-700 ring-1 ring-rose-200">
-              Denied: {stats.denied}
-            </span>
-          </div>
-
-          <div className="text-xs text-slate-500">
-            Showing <span className="font-medium text-slate-700">{filteredVisitors.length}</span> of{" "}
-            <span className="font-medium text-slate-700">{visitors.length}</span>
+      {/* Content */}
+      {loading ? (
+        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+          {Array.from({ length: 6 }).map((_, i) => (
+            <div key={i} className="h-44 rounded-2xl border border-slate-200 bg-white animate-pulse" />
+          ))}
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-200 bg-white p-12 text-center">
+          <p className="text-base font-semibold text-slate-800">No matching visitors</p>
+          <p className="text-sm text-slate-500 mt-1">
+            Adjust your filters or create a new visitor pass.
+          </p>
+        </div>
+      ) : viewMode === "table" ? (
+        <div className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="min-w-full text-sm">
+              <thead className="bg-slate-50 border-b border-slate-200">
+                <tr>
+                  <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Visitor
+                  </th>
+                  <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Type
+                  </th>
+                  <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Pass Code
+                  </th>
+                  <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Status
+                  </th>
+                  <th className="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Requested
+                  </th>
+                  <th className="px-4 py-3 text-right text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Actions
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filtered.map((v) => (
+                  <tr
+                    key={v.id}
+                    onClick={() => setDetailVisitor(v)}
+                    className="cursor-pointer hover:bg-slate-50/80 transition"
+                  >
+                    <td className="px-4 py-3.5">
+                      <p className="font-semibold text-slate-900">{v.name}</p>
+                      <p className="text-xs text-slate-500">{v.purpose || "—"}</p>
+                    </td>
+                    <td className="px-4 py-3.5">
+                      <VisitorTypeBadge type={v.visitor_type} />
+                    </td>
+                    <td className="px-4 py-3.5">
+                      {v.pass_code && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPassVisitor(v);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-1 font-mono text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+                        >
+                          <QrCodeIcon className="w-3.5 h-3.5" />
+                          {v.pass_code}
+                        </button>
+                      )}
+                    </td>
+                    <td className="px-4 py-3.5">
+                      <StatusBadge status={v.status} />
+                    </td>
+                    <td className="px-4 py-3.5 text-xs text-slate-500 whitespace-nowrap">
+                      {formatDateTime(v.created_at)}
+                    </td>
+                    <td
+                      className="px-4 py-3.5 text-right space-x-2 whitespace-nowrap"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {v.status === "pending" && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busyId === v.id}
+                            onClick={() => handleApprove(v.id)}
+                            className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyId === v.id}
+                            onClick={() => setDenyTarget(v)}
+                            className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-700"
+                          >
+                            Deny
+                          </button>
+                        </>
+                      )}
+                      {v.status === "approved" && (
+                        <button
+                          type="button"
+                          disabled={busyId === v.id}
+                          onClick={() => handleCancel(v)}
+                          className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100"
+                        >
+                          Cancel
+                        </button>
+                      )}
+                      {["pending", "approved"].includes(v.status) && (
+                        <button
+                          type="button"
+                          onClick={() => setEditVisitor(v)}
+                          className="rounded-lg p-1.5 text-slate-400 hover:bg-indigo-50 hover:text-indigo-600"
+                          title="Edit"
+                        >
+                          <EditIcon className="w-4 h-4" />
+                        </button>
+                      )}
+                      {["pending", "denied", "cancelled", "expired"].includes(v.status) && (
+                        <button
+                          type="button"
+                          disabled={busyId === v.id}
+                          onClick={() => handleDelete(v)}
+                          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                          title="Delete"
+                        >
+                          <TrashIcon className="w-4 h-4" />
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
-
-        {errorMsg ? (
-          <div className="bg-white rounded-xl shadow-sm p-5 border border-rose-100">
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <p className="text-sm font-medium text-rose-700">Something went wrong</p>
-                <p className="text-sm text-slate-600 mt-1">{errorMsg}</p>
-              </div>
-              <button
-                onClick={handleRefresh}
-                className="rounded-lg bg-slate-900 px-3 py-2 text-sm text-white hover:bg-slate-800"
-              >
-                Retry
-              </button>
-            </div>
-          </div>
-        ) : loading ? (
-          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {Array.from({ length: 6 }).map((_, i) => (
+      ) : (
+        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+          {filtered.map((v) => {
+            const canDelete = ["pending", "denied", "cancelled", "expired"].includes(v.status);
+            return (
               <div
-                key={i}
-                className="bg-white rounded-xl shadow-sm border border-slate-200 p-5"
+                key={v.id}
+                onClick={() => setDetailVisitor(v)}
+                className="cursor-pointer rounded-2xl border border-slate-200 bg-white p-5 flex flex-col justify-between shadow-xs hover:border-indigo-300 hover:shadow-md transition"
               >
-                <div className="animate-pulse">
+                <div>
                   <div className="flex items-start justify-between gap-3">
-                    <div className="h-5 w-40 rounded bg-slate-100" />
-                    <div className="h-5 w-20 rounded-full bg-slate-100" />
+                    <div className="min-w-0">
+                      <h3 className="font-bold text-base text-slate-900 truncate">{v.name}</h3>
+                      <p className="text-sm text-slate-500 mt-0.5 line-clamp-1">
+                        {v.purpose || "Visit"}
+                        {v.company ? ` • ${v.company}` : ""}
+                      </p>
+                    </div>
+                    <StatusBadge status={v.status} />
                   </div>
-                  <div className="mt-3 h-4 w-3/4 rounded bg-slate-100" />
-                  <div className="mt-4 h-3 w-32 rounded bg-slate-100" />
-                  <div className="mt-5 h-px w-full bg-slate-100" />
-                  <div className="mt-4 flex gap-2">
-                    <div className="h-9 flex-1 rounded bg-slate-100" />
-                    <div className="h-9 w-24 rounded bg-slate-100" />
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : filteredVisitors.length === 0 ? (
-          <div className="bg-white rounded-xl shadow-sm p-8 text-center border border-slate-200">
-            <p className="text-slate-700 font-medium">No visitors found</p>
-            <p className="text-slate-500 text-sm mt-1">
-              Try clearing filters or searching for a different name.
-            </p>
-          </div>
-        ) : (
-          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {filteredVisitors.map((v) => {
-              const statusLower = String(v.status ?? "").toLowerCase();
-              const canDelete =
-                statusLower === "pending" || statusLower === "denied";
 
-              return (
-                <div
-                  key={v.id}
-                  className="bg-white rounded-xl shadow-sm border border-slate-200 p-5 flex flex-col justify-between hover:shadow-md transition-shadow"
-                >
-                  <div>
-                    <div className="flex items-start justify-between gap-3 mb-3">
-                      <div className="min-w-0">
-                        <h3 className="font-semibold text-base text-slate-900 truncate">
-                          {v.name}
-                        </h3>
-                        <p className="text-sm text-slate-600 mt-0.5 line-clamp-2">
-                          {v.purpose || "—"}
-                        </p>
-                      </div>
-                      <span
-                        className={`shrink-0 px-2.5 py-1 rounded-full text-xs font-semibold uppercase tracking-wide ${getStatusColor(
-                          v.status
-                        )}`}
-                        title={formatStatus(v.status)}
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <VisitorTypeBadge type={v.visitor_type} />
+                    {v.pass_code && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPassVisitor(v);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 font-mono text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
                       >
-                        {formatStatus(v.status)}
+                        <QrCodeIcon className="w-3.5 h-3.5" />
+                        {v.pass_code}
+                      </button>
+                    )}
+                    {v.vehicle_no && (
+                      <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600">
+                        {v.vehicle_no}
                       </span>
-                    </div>
-
-                    <div className="text-xs text-slate-500">
-                      Requested:{" "}
-                      <span className="text-slate-700">
-                        {formatDeviceDateTime(v.created_at)}
-                      </span>
-                    </div>
+                    )}
                   </div>
 
-                  <div className="flex gap-2 mt-4 border-t border-slate-100 pt-4">
-                    {statusLower === "pending" && (
+                  <p className="mt-3 text-xs text-slate-400">
+                    Created {formatDateTime(v.created_at)}
+                  </p>
+                </div>
+
+                {(v.status === "pending" || v.status === "approved" || canDelete) && (
+                  <div
+                    className="mt-4 pt-3.5 border-t border-slate-100 flex items-center gap-2"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {v.status === "pending" && (
                       <>
                         <button
-                          className="flex-1 rounded-lg bg-emerald-600 text-white px-3 py-2 text-sm font-medium hover:bg-emerald-700 active:bg-emerald-800"
-                          onClick={() => updateVisitorStatus(v.id, "approved")}
+                          type="button"
+                          disabled={busyId === v.id}
+                          onClick={() => handleApprove(v.id)}
+                          className="flex-1 rounded-xl bg-emerald-600 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition"
                         >
                           Approve
                         </button>
                         <button
-                          className="flex-1 rounded-lg bg-rose-600 text-white px-3 py-2 text-sm font-medium hover:bg-rose-700 active:bg-rose-800"
-                          onClick={() => updateVisitorStatus(v.id, "denied")}
+                          type="button"
+                          disabled={busyId === v.id}
+                          onClick={() => setDenyTarget(v)}
+                          className="flex-1 rounded-xl bg-rose-600 py-2 text-xs font-semibold text-white hover:bg-rose-700 transition"
                         >
                           Deny
                         </button>
                       </>
                     )}
-
+                    {v.status === "approved" && (
+                      <button
+                        type="button"
+                        disabled={busyId === v.id}
+                        onClick={() => handleCancel(v)}
+                        className="flex-1 rounded-xl border border-slate-200 bg-white py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition"
+                      >
+                        Cancel Pass
+                      </button>
+                    )}
+                    {["pending", "approved"].includes(v.status) && (
+                      <button
+                        type="button"
+                        onClick={() => setEditVisitor(v)}
+                        className="rounded-xl border border-slate-200 bg-white p-2 text-slate-500 hover:bg-indigo-50 hover:text-indigo-600 hover:border-indigo-200 transition"
+                        title="Edit / Reschedule"
+                      >
+                        <EditIcon className="w-4 h-4" />
+                      </button>
+                    )}
                     {canDelete && (
                       <button
-                        className="rounded-lg border border-slate-200 bg-white text-slate-700 px-3 py-2 text-sm font-medium hover:bg-slate-50 active:bg-slate-100"
-                        onClick={() => deleteVisitor(v.id)}
+                        type="button"
+                        disabled={busyId === v.id}
+                        onClick={() => handleDelete(v)}
+                        className="rounded-xl border border-slate-200 bg-white p-2 text-slate-500 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 transition"
+                        title="Delete entry"
                       >
-                        Delete
+                        <TrashIcon className="w-4 h-4" />
                       </button>
                     )}
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <PassCardModal visitor={passVisitor} onClose={() => setPassVisitor(null)} />
+      <VisitorDetailModal
+        visitor={detailVisitor}
+        onClose={() => setDetailVisitor(null)}
+        onShowPass={(v) => {
+          setDetailVisitor(null);
+          setPassVisitor(v);
+        }}
+      />
+      <VisitorEditModal
+        visitor={editVisitor}
+        role="resident"
+        onClose={() => setEditVisitor(null)}
+        onSaved={fetchVisitors}
+      />
+      <DenyModal
+        visitor={denyTarget}
+        onClose={() => setDenyTarget(null)}
+        onConfirm={handleDeny}
+        loading={Boolean(busyId)}
+      />
+    </AppShell>
   );
 }

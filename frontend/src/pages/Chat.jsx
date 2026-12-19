@@ -1,175 +1,260 @@
-import { useState, useEffect, useRef } from "react";
-import axios from "axios";
-import Navbar from "../components/Navbar";
-import { supabase } from "../supabaseClient";
-
-const apiurl = import.meta.env.VITE_API_URL || '';
+import { useEffect, useRef, useState } from "react";
+import AppShell from "../components/AppShell";
+import { apiFetch } from "../utils/api";
+import { getUserProfile } from "../supabaseClient";
+import { StatusBadge } from "../components/StatusBadge";
+import PassCardModal from "../components/PassCardModal";
+import { QrCodeIcon, SendIcon, SparklesIcon } from "../components/Icons";
 
 export default function Chat() {
+  const [profile, setProfile] = useState(null);
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState([]);
   const [visitors, setVisitors] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [passVisitor, setPassVisitor] = useState(null);
   const bottomRef = useRef(null);
 
+  const fetchContext = async () => {
+    try {
+      const [p, vRes] = await Promise.all([
+        getUserProfile(),
+        apiFetch("/api/visitors?limit=25").catch(() => ({ visitors: [] })),
+      ]);
+      setProfile(p);
+      setVisitors(vRes.visitors || []);
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
-    fetchVisitors();
+    fetchContext();
   }, []);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, loading]);
 
-  const fetchVisitors = async () => {
-    try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData?.session?.access_token;
-      if (!token) return;
+  const role = profile?.role || "resident";
 
-      const resp = await fetch(`${apiurl}/api/visitors`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await resp.json();
-      if (resp.ok) {
-        setVisitors(data.visitors || []);
-      }
-    } catch (err) {
-      console.error('Failed to fetch visitors:', err);
-    }
-  };
+  const quickPrompts =
+    role === "guard"
+      ? [
+          "Show pending visitors",
+          "Who is inside right now?",
+          "Check in Ramesh",
+          "Check out Ramesh",
+        ]
+      : role === "admin"
+      ? [
+          "Who is inside right now?",
+          "Show pending visitors",
+          "Create guest pass for Priya tomorrow 5pm",
+          "Broadcast: Water maintenance tomorrow at 9am",
+        ]
+      : [
+          "Create guest pass for Sarah tomorrow 6pm",
+          "Show pending visitors",
+          "Approve Ramesh",
+          "Who is inside right now?",
+        ];
 
-  const handleSend = async () => {
-    if (!input.trim() || loading) return;
+  const handleSend = async (overrideText) => {
+    const raw = (overrideText ?? input).trim();
+    if (!raw || loading) return;
     setLoading(true);
-
-    const userMsg = { from: "user", text: input };
-    setMessages((m) => [...m, userMsg]);
-    const userInput = input;
-    setInput("");
+    setMessages((m) => [...m, { from: "user", text: raw }]);
+    if (!overrideText) setInput("");
 
     try {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const token = sessionData?.session?.access_token;
+      const visitorContext =
+        visitors.length > 0
+          ? `\n\nCurrent visitors:\n${visitors
+              .slice(0, 20)
+              .map((v) => `- ${v.name} (${v.status}, code ${v.pass_code || "N/A"}) - ID: ${v.id}`)
+              .join("\n")}`
+          : "\n\nNo visitors found.";
 
-      const visitorContext = visitors.length > 0
-        ? `\n\nCurrent visitors:\n${visitors.map(v => `- ${v.name} (${v.status}) - ID: ${v.id}`).join('\n')}`
-        : '\n\nNo visitors found.';
+      const data = await apiFetch("/api/chat", {
+        method: "POST",
+        body: JSON.stringify({ message: raw + visitorContext }),
+      });
 
-      const fullMessage = userInput + visitorContext;
+      const botText = data.reply || data.message || data.result || "Done.";
+      setMessages((m) => [
+        ...m,
+        {
+          from: "bot",
+          text: botText,
+          visitor: data.visitor || null,
+          visitorsList: data.visitors || null,
+        },
+      ]);
 
-      const res = await axios.post(`${apiurl}/api/chat`,
-        { message: fullMessage },
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-
-      const botText = res.data.reply || res.data.result || res.data.message || 'Done';
-      setMessages((m) => [...m, { from: 'bot', text: botText }]);
-
-      if (res.data.result) {
-        setTimeout(fetchVisitors, 1000);
+      if (data.result) {
+        fetchContext();
       }
     } catch (err) {
-      console.error('Chat error:', err);
-      const errorMsg = err?.response?.data?.error || err.message || 'Could not reach AI service';
-      setMessages((m) => [...m, { from: 'bot', text: `Error: ${errorMsg}` }]);
+      setMessages((m) => [
+        ...m,
+        { from: "bot", text: `Error: ${err.message || "Could not reach AI Copilot"}` },
+      ]);
     } finally {
       setLoading(false);
     }
   };
 
-  const onKeyDown = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      handleSend();
-    }
-  };
-
   return (
-    <div className="h-screen flex flex-col bg-gradient-to-b from-slate-50 to-white">
-      <Navbar />
-
-      <div className="flex-1 max-w-4xl w-full mx-auto p-4 flex flex-col h-[calc(100vh-64px)]">
-        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 flex-1 flex flex-col overflow-hidden">
-
-          <div className="bg-white border-b border-gray-100 p-4">
-            <h1 className="text-lg font-bold text-gray-800">AI Copilot</h1>
-            <p className="text-xs text-gray-500">Assistant enables you to manage visitors via natural language</p>
-          </div>
-
-          <div className="flex-1 overflow-y-auto p-6 space-y-4 bg-slate-50/60">
-            {messages.length === 0 && (
-              <div className="text-center py-10">
-                <div className="inline-block p-4 bg-blue-50 rounded-full mb-4">
-                  <span className="text-2xl">🤖</span>
+    <AppShell
+      title="AI Security Copilot"
+      subtitle="Manage visitors, issue pre-approved passes, and inspect gate status in plain language."
+    >
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 h-[calc(100vh-13rem)] min-h-[520px]">
+        {/* Chat Thread */}
+        <div className="lg:col-span-2 rounded-2xl border border-slate-200 bg-white shadow-xs flex flex-col overflow-hidden">
+          <div className="flex-1 overflow-y-auto p-5 space-y-4 bg-slate-50/50">
+            {messages.length === 0 ? (
+              <div className="py-10 text-center max-w-md mx-auto">
+                <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
+                  <SparklesIcon className="w-6 h-6" />
                 </div>
-                <h3 className="text-gray-900 font-medium mb-2">How can I help you today?</h3>
-                <div className="text-sm text-gray-500 space-y-1">
-                  <p>Try "Check in John"</p>
-                  <p>Try "Create a pass for Sarah tomorrow"</p>
+                <h3 className="text-base font-bold text-slate-900">How can I assist at the gate?</h3>
+                <p className="text-sm text-slate-500 mt-1">
+                  Try one of the commands below or type any visitor management instruction.
+                </p>
+                <div className="mt-5 flex flex-wrap justify-center gap-2">
+                  {quickPrompts.map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => handleSend(p)}
+                      className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/50 transition"
+                    >
+                      {p}
+                    </button>
+                  ))}
                 </div>
+              </div>
+            ) : (
+              messages.map((m, i) => (
+                <div key={i} className={`flex ${m.from === "user" ? "justify-end" : "justify-start"}`}>
+                  <div
+                    className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm shadow-xs ${
+                      m.from === "user"
+                        ? "bg-slate-900 text-white rounded-br-sm"
+                        : "bg-white border border-slate-200 text-slate-800 rounded-bl-sm"
+                    }`}
+                  >
+                    <p className="whitespace-pre-line leading-relaxed">{m.text}</p>
 
-                {visitors.length > 0 && (
-                  <div className="mt-8 text-left max-w-xs mx-auto bg-white p-4 rounded-xl border border-gray-100 shadow-sm">
-                    <p className="text-xs font-semibold text-gray-400 uppercase mb-2">Active Visitors</p>
-                    {visitors.slice(0, 3).map(v => (
-                      <div key={v.id} className="text-sm text-gray-600 py-1 border-b border-gray-50 last:border-0">
-                        {v.name} <span className="text-xs text-gray-400">({v.status})</span>
+                    {m.visitor && (
+                      <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 flex items-center justify-between gap-3">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-slate-900 text-xs">
+                              {m.visitor.name}
+                            </span>
+                            <StatusBadge status={m.visitor.status} />
+                          </div>
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            {m.visitor.purpose || "Pass"}
+                          </p>
+                        </div>
+                        {m.visitor.pass_code && (
+                          <button
+                            type="button"
+                            onClick={() => setPassVisitor(m.visitor)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 font-mono text-xs font-bold text-white hover:bg-indigo-700"
+                          >
+                            <QrCodeIcon className="w-3.5 h-3.5" />
+                            {m.visitor.pass_code}
+                          </button>
+                        )}
                       </div>
-                    ))}
-                    {visitors.length > 3 && <p className="text-xs text-gray-400 mt-2">+ {visitors.length - 3} more</p>}
+                    )}
                   </div>
-                )}
-              </div>
-            )}
-
-            {messages.map((m, i) => (
-              <div key={i} className={`flex ${m.from === 'user' ? 'justify-end' : 'justify-start'}`}>
-                <div className={`max-w-[75%] rounded-2xl px-5 py-3 shadow-sm text-sm leading-relaxed ${m.from === 'user'
-                    ? 'bg-blue-600 text-white rounded-br-none'
-                    : 'bg-white border border-gray-100 text-gray-800 rounded-bl-none'
-                  }`}>
-                  {m.text}
                 </div>
-              </div>
-            ))}
+              ))
+            )}
 
             {loading && (
               <div className="flex justify-start">
-                <div className="max-w-[75%] rounded-2xl px-5 py-3 shadow-sm text-sm bg-white border border-slate-200 text-slate-700">
-                  Thinking...
+                <div className="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-xs font-medium text-slate-500">
+                  Processing security command…
                 </div>
               </div>
             )}
-
             <div ref={bottomRef} />
           </div>
 
-          <div className="p-4 bg-white border-t border-gray-100">
-            <div className="relative flex items-center">
+          <div className="border-t border-slate-200 bg-white p-3.5">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSend();
+              }}
+              className="flex items-center gap-2"
+            >
               <input
-                className="w-full bg-gray-100 border-0 rounded-full pl-5 pr-12 py-3 focus:ring-2 focus:ring-blue-100 focus:bg-white transition-all text-sm"
-                placeholder="Type your command..."
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                onKeyDown={onKeyDown}
+                placeholder="Ask AI Copilot (e.g., Approve Ramesh or Who is inside?)"
+                className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm outline-none focus:bg-white focus:border-indigo-400"
               />
               <button
-                className={`absolute right-2 p-2 rounded-full transition-colors ${loading || !input.trim() ? 'bg-gray-200 text-gray-400' : 'bg-blue-600 text-white hover:bg-blue-700 shadow-sm'
-                  }`}
-                onClick={handleSend}
+                type="submit"
                 disabled={loading || !input.trim()}
+                className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 disabled:bg-slate-200 disabled:text-slate-400 transition"
+                aria-label="Send message"
               >
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4">
-                  <path d="M3.478 2.405a.75.75 0 00-.926.94l2.432 7.905H13.5a.75.75 0 010 1.5H4.984l-2.432 7.905a.75.75 0 00.926.94 60.519 60.519 0 0018.445-8.986.75.75 0 000-1.218A60.517 60.517 0 003.478 2.405z" />
-                </svg>
+                <SendIcon className="w-4 h-4" />
               </button>
-            </div>
-            <p className="text-center text-xs text-gray-400 mt-2">
-              AI can make mistakes. Please verify important actions.
-            </p>
+            </form>
+          </div>
+        </div>
+
+        {/* Live Context Sidebar */}
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs flex flex-col overflow-hidden">
+          <h3 className="text-sm font-bold text-slate-900">Active Visitor Context</h3>
+          <p className="text-xs text-slate-500 mt-0.5 mb-4">
+            Click a visitor to prefill a quick action.
+          </p>
+          <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+            {visitors.length === 0 ? (
+              <p className="text-xs text-slate-400 py-6 text-center">No visitors available.</p>
+            ) : (
+              visitors.slice(0, 12).map((v) => (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() =>
+                    setInput(
+                      v.status === "pending"
+                        ? `Approve ${v.name}`
+                        : v.status === "approved" && role !== "resident"
+                        ? `Check in ${v.name}`
+                        : `Check out ${v.name}`
+                    )
+                  }
+                  className="w-full text-left rounded-xl border border-slate-100 bg-slate-50/70 p-3 hover:border-indigo-200 hover:bg-indigo-50/40 transition"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-900 truncate">{v.name}</span>
+                    <StatusBadge status={v.status} />
+                  </div>
+                  <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+                    <span className="truncate">{v.purpose || "Visit"}</span>
+                    {v.pass_code && <span className="font-mono font-semibold">{v.pass_code}</span>}
+                  </div>
+                </button>
+              ))
+            )}
           </div>
         </div>
       </div>
-    </div>
+
+      <PassCardModal visitor={passVisitor} onClose={() => setPassVisitor(null)} />
+    </AppShell>
   );
 }

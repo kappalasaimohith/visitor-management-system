@@ -1,277 +1,459 @@
-import { useState, useEffect } from "react";
-import { supabase, getUserProfile } from "../supabaseClient";
-import Navbar from "../components/Navbar";
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import AppShell from "../components/AppShell";
+import PassCardModal from "../components/PassCardModal";
+import { apiFetch, formatDateTime } from "../utils/api";
+import { getUserProfile } from "../supabaseClient";
+import { useToast } from "../components/ToastContext";
+import { QrCodeIcon, SparklesIcon } from "../components/Icons";
+
+const VISITOR_TYPES = [
+  { value: "guest", label: "Guest" },
+  { value: "delivery", label: "Delivery" },
+  { value: "cab", label: "Cab / Taxi" },
+  { value: "service", label: "Service" },
+  { value: "contractor", label: "Contractor" },
+];
+
+const COMPANY_PRESETS = {
+  delivery: ["Amazon", "Flipkart", "Swiggy", "Zomato", "BlueDart"],
+  cab: ["Uber", "Ola", "Rapido"],
+  service: ["Urban Company", "Electrician", "Plumber", "Internet Tech"],
+};
+
+function toLocalInputString(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`;
+}
 
 export default function VisitorForm() {
+  const { toast } = useToast();
+  const [profile, setProfile] = useState(null);
+  const [households, setHouseholds] = useState([]);
+  const [selectedHouseholdId, setSelectedHouseholdId] = useState("");
+
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [purpose, setPurpose] = useState("");
-  const [profile, setProfile] = useState(null);
-  const [scheduled_time, setScheduledTime] = useState("");
-  const [notifyHost, setNotifyHost] = useState(true);
-  const [chatOpen, setChatOpen] = useState(false);
-  const [chatInput, setChatInput] = useState('');
-  const [chatMessages, setChatMessages] = useState([]);
+  const [visitorType, setVisitorType] = useState("guest");
+  const [company, setCompany] = useState("");
+  const [vehicleNo, setVehicleNo] = useState("");
+  const [guestCount, setGuestCount] = useState(1);
+  const [scheduledFrom, setScheduledFrom] = useState(() => toLocalInputString(new Date()));
+  const [scheduledTo, setScheduledTo] = useState(() =>
+    toLocalInputString(new Date(Date.now() + 4 * 60 * 60 * 1000))
+  );
+  const [notes, setNotes] = useState("");
+  const [isPreapproved, setIsPreapproved] = useState(true);
   const [submitting, setSubmitting] = useState(false);
-  const [formError, setFormError] = useState("");
-  const [chatLoading, setChatLoading] = useState(false);
+
+  const [createdPass, setCreatedPass] = useState(null);
 
   useEffect(() => {
     (async () => {
       const p = await getUserProfile();
       setProfile(p);
+      if (p?.role === "admin") {
+        try {
+          const res = await apiFetch("/api/households");
+          setHouseholds(res.households || []);
+          if (res.households?.[0]?.id) setSelectedHouseholdId(res.households[0].id);
+        } catch {
+          // ignore
+        }
+      }
     })();
   }, []);
 
-  const toIsoFromDeviceLocalDateTime = (value) => {
-    // value is from <input type="datetime-local"> => "YYYY-MM-DDTHH:mm"
-    if (!value) return null;
-    const [datePart, timePart] = String(value).split("T");
-    if (!datePart || !timePart) return null;
-
-    const [y, m, d] = datePart.split("-").map(Number);
-    const [hh, mm] = timePart.split(":").map(Number);
-    if (![y, m, d, hh, mm].every((n) => Number.isFinite(n))) return null;
-
-    // Construct as device-local time explicitly
-    const dt = new Date(y, m - 1, d, hh, mm, 0, 0);
-    if (Number.isNaN(dt.getTime())) return null;
-    return dt.toISOString();
+  const applyTimePreset = (hoursFromNow, durationHours) => {
+    const start = new Date(Date.now() + hoursFromNow * 60 * 60 * 1000);
+    const end = new Date(start.getTime() + durationHours * 60 * 60 * 1000);
+    setScheduledFrom(toLocalInputString(start));
+    setScheduledTo(toLocalInputString(end));
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (e) => {
+    e.preventDefault();
     if (submitting) return;
-    setFormError("");
-
-    if (profile?.role === "guard") return alert("Guards cannot create visitors");
-    if (!name.trim()) return setFormError("Visitor name is required.");
-    if (!purpose.trim()) return setFormError("Purpose is required.");
-
-    const sessionResp = await supabase.auth.getSession();
-    const accessToken =
-      sessionResp?.data?.session?.access_token || sessionResp?.session?.access_token || null;
-    if (!accessToken) return alert("Please sign in again");
+    if (!name.trim()) {
+      toast.error("Visitor name is required.");
+      return;
+    }
 
     setSubmitting(true);
     try {
-      const API = import.meta.env.VITE_API_URL || "";
-      const resp = await fetch(`${API}/api/visitors/create`, {
+      const payload = {
+        name: name.trim(),
+        phone: phone.trim() || null,
+        purpose: purpose.trim() || `${visitorType.charAt(0).toUpperCase() + visitorType.slice(1)} visit`,
+        visitor_type: visitorType,
+        company: company.trim() || null,
+        vehicle_no: vehicleNo.trim().toUpperCase() || null,
+        guest_count: guestCount,
+        scheduled_from: scheduledFrom ? new Date(scheduledFrom).toISOString() : null,
+        scheduled_to: scheduledTo ? new Date(scheduledTo).toISOString() : null,
+        notes: notes.trim() || null,
+        is_preapproved: isPreapproved,
+        ...(profile?.role === "admin" && selectedHouseholdId
+          ? { host_household_id: selectedHouseholdId }
+          : {}),
+      };
+
+      const res = await apiFetch("/api/visitors/create", {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
-        body: JSON.stringify({
-          name: name.trim(),
-          phone: phone.trim(),
-          purpose: purpose.trim(),
-          scheduled_time: toIsoFromDeviceLocalDateTime(scheduled_time),
-        }),
+        body: JSON.stringify(payload),
       });
 
-      if (!resp.ok) {
-        const text = await resp.text();
-        console.error("Create visitor failed", text);
-        setFormError("Failed to create visitor.");
-        return;
+      toast.success(
+        isPreapproved
+          ? `Pre-approved pass created (${res.visitor.pass_code})`
+          : "Visitor request submitted for approval"
+      );
+      if (res.watchlistWarning) {
+        toast.info(
+          `Watchlist Warning: ${res.watchlistWarning.name} — ${res.watchlistWarning.reason}`,
+          "Security Alert"
+        );
       }
-
+      setCreatedPass(res.visitor);
       setName("");
       setPhone("");
       setPurpose("");
-      setScheduledTime("");
-      alert("Visitor created!");
+      setCompany("");
+      setVehicleNo("");
+      setGuestCount(1);
+      setNotes("");
     } catch (err) {
-      console.error("API error", err);
-      setFormError("Error creating visitor.");
+      toast.error(err.message || "Failed to create visitor pass");
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleChatSend = async () => {
-    if (!chatInput.trim() || chatLoading) return;
-
-    const API = import.meta.env.VITE_API_URL || "";
-    const { data: sessionData } = await supabase.auth.getSession();
-    const accessToken = sessionData?.session?.access_token;
-    if (!accessToken) {
-      setChatMessages((m) => [...m, { from: "bot", text: "Please sign in again." }]);
-      return;
-    }
-
-    const msgText = chatInput.trim();
-    setChatMessages((m) => [...m, { from: "user", text: msgText }]);
-    setChatInput("");
-    setChatLoading(true);
-
-    try {
-      const resp = await fetch(`${API}/api/chat`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
-        body: JSON.stringify({ message: msgText }),
-      });
-      const data = await resp.json().catch(() => null);
-      const botText = data?.reply || data?.message || "No response";
-      setChatMessages((m) => [...m, { from: "bot", text: botText }]);
-    } catch (err) {
-      console.error("Chat error", err);
-      setChatMessages((m) => [...m, { from: "bot", text: "Error: could not reach chat service" }]);
-    } finally {
-      setChatLoading(false);
-    }
-  };
+  const presets = COMPANY_PRESETS[visitorType] || [];
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-slate-50 to-white">
-      <Navbar />
-      <div className="max-w-2xl mx-auto py-10 px-4 sm:px-6 lg:px-8">
-        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-          <div className="bg-gradient-to-r from-blue-600 to-indigo-600 px-6 py-5">
-            <h1 className="text-xl font-semibold tracking-tight text-white">Create Visitor Pass</h1>
-            <p className="text-blue-100 text-sm">Schedule a visit or create an instant pass</p>
+    <AppShell
+      title="Create Visitor Pass"
+      subtitle="Pre-approve guests with an instant 6-character gate code or schedule an expected visit."
+      actions={
+        <Link
+          to="/chat"
+          className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+        >
+          <SparklesIcon className="w-4 h-4 text-indigo-600" />
+          Create via AI Copilot
+        </Link>
+      }
+    >
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* Form Column */}
+        <form
+          onSubmit={handleSubmit}
+          className="lg:col-span-2 rounded-2xl border border-slate-200 bg-white p-6 shadow-xs space-y-6"
+        >
+          {/* Category Selector */}
+          <div>
+            <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">
+              Visitor Category
+            </label>
+            <div className="flex flex-wrap gap-2">
+              {VISITOR_TYPES.map((t) => (
+                <button
+                  key={t.value}
+                  type="button"
+                  onClick={() => setVisitorType(t.value)}
+                  className={`rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
+                    visitorType === t.value
+                      ? "border-indigo-600 bg-indigo-50 text-indigo-700 ring-2 ring-indigo-100"
+                      : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <div className="p-8 space-y-6">
-            {formError && (
-              <div className="rounded-xl border border-rose-100 bg-rose-50 px-4 py-3 text-sm text-rose-700">
-                {formError}
-              </div>
-            )}
+          {profile?.role === "admin" && households.length > 0 && (
+            <div>
+              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+                Host Household
+              </label>
+              <select
+                value={selectedHouseholdId}
+                onChange={(e) => setSelectedHouseholdId(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm outline-none focus:border-indigo-400"
+              >
+                {households.map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.flat_no ? `${h.flat_no} — ` : ""}
+                    {h.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Visitor Name</label>
-                <input
-                  placeholder="Enter name"
-                  className="w-full rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm outline-none focus:ring-4 focus:ring-slate-100 focus:border-slate-300"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Phone Number</label>
-                <input
-                  type="tel"
-                  placeholder="Enter phone"
-                  className="w-full rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm outline-none focus:ring-4 focus:ring-slate-100 focus:border-slate-300"
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                />
-              </div>
+          {/* Core Details */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+                Visitor Name *
+              </label>
+              <input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="e.g. Rohan Sharma"
+                className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-indigo-400 focus:ring-4 focus:ring-indigo-50"
+                required
+              />
             </div>
 
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Purpose of Visit</label>
+              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+                Phone Number
+              </label>
               <input
-                placeholder="e.g. Delivery, Guest, Maintenance"
-                className="w-full rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm outline-none focus:ring-4 focus:ring-slate-100 focus:border-slate-300"
+                type="tel"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                placeholder="+91 98765 43210"
+                className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-indigo-400 focus:ring-4 focus:ring-indigo-50"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+                Purpose of Visit
+              </label>
+              <input
                 value={purpose}
                 onChange={(e) => setPurpose(e.target.value)}
+                placeholder="e.g. Dinner guest, Parcel drop, Plumbing"
+                className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-indigo-400 focus:ring-4 focus:ring-indigo-50"
               />
             </div>
 
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">Scheduled Time (Optional)</label>
-              <input
-                type="datetime-local"
-                className="w-full rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-sm outline-none focus:ring-4 focus:ring-slate-100 focus:border-slate-300"
-                value={scheduled_time}
-                onChange={(e) => setScheduledTime(e.target.value)}
-              />
-            </div>
-
-            <div className="flex items-center">
-              <input
-                type="checkbox"
-                id="notify"
-                checked={notifyHost}
-                onChange={(e) => setNotifyHost(e.target.checked)}
-                className="h-4 w-4 text-blue-600 focus:ring-blue-500 border-slate-300 rounded"
-              />
-              <label htmlFor="notify" className="ml-2 block text-sm text-slate-800">
-                Notify host on creation
+              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+                Company / Platform (Optional)
               </label>
+              <input
+                value={company}
+                onChange={(e) => setCompany(e.target.value)}
+                placeholder="e.g. Amazon, Uber, Urban Company"
+                className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm outline-none focus:border-indigo-400 focus:ring-4 focus:ring-indigo-50"
+              />
+              {presets.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {presets.map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => setCompany(p)}
+                      className="rounded-md bg-slate-100 hover:bg-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                    >
+                      {p}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+                Vehicle Number (Optional)
+              </label>
+              <input
+                value={vehicleNo}
+                onChange={(e) => setVehicleNo(e.target.value.toUpperCase())}
+                placeholder="KA-01-AB-1234"
+                className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm font-mono uppercase outline-none focus:border-indigo-400 focus:ring-4 focus:ring-indigo-50"
+              />
             </div>
 
-            <div className="pt-4 flex items-center justify-between border-t border-slate-100">
-              <button
-                onClick={() => setChatOpen(true)}
-                className="text-blue-700 hover:text-blue-800 font-medium text-sm"
-                type="button"
-              >
-                Use AI Copilot
-              </button>
+            <div>
+              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+                Group Size
+              </label>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setGuestCount((c) => Math.max(1, c - 1))}
+                  className="h-10 w-10 rounded-xl border border-slate-200 bg-white font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  −
+                </button>
+                <span className="w-10 text-center font-semibold tabular-nums text-slate-900">
+                  {guestCount}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setGuestCount((c) => Math.min(25, c + 1))}
+                  className="h-10 w-10 rounded-xl border border-slate-200 bg-white font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+          </div>
 
-              <button
-                onClick={handleSubmit}
-                disabled={submitting}
-                className={`px-6 py-2.5 rounded-lg transition font-medium ${
-                  submitting ? "bg-blue-300 text-white cursor-not-allowed" : "bg-blue-600 text-white hover:bg-blue-700 shadow-sm"
-                }`}
-                type="button"
-              >
-                {submitting ? "Creating..." : "Create Pass"}
-              </button>
+          {/* Schedule Window */}
+          <div className="rounded-2xl border border-slate-100 bg-slate-50/70 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                Valid Entry Window
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => applyTimePreset(0, 2)}
+                  className="rounded-lg bg-white border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                >
+                  Now (2 hrs)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyTimePreset(0, 12)}
+                  className="rounded-lg bg-white border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                >
+                  Today (12 hrs)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyTimePreset(24, 8)}
+                  className="rounded-lg bg-white border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                >
+                  Tomorrow
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">From</label>
+                <input
+                  type="datetime-local"
+                  value={scheduledFrom}
+                  onChange={(e) => setScheduledFrom(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-indigo-400"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Until</label>
+                <input
+                  type="datetime-local"
+                  value={scheduledTo}
+                  onChange={(e) => setScheduledTo(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-indigo-400"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+              Gate Instructions / Notes (Optional)
+            </label>
+            <textarea
+              rows={2}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="e.g. Ask guard to direct to Tower A elevator"
+              className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm outline-none focus:border-indigo-400 focus:ring-4 focus:ring-indigo-50"
+            />
+          </div>
+
+          <label className="flex items-start gap-3 rounded-xl border border-indigo-100 bg-indigo-50/50 p-3.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={isPreapproved}
+              onChange={(e) => setIsPreapproved(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            <div>
+              <span className="block text-sm font-semibold text-slate-900">
+                Pre-approve gate pass immediately
+              </span>
+              <span className="block text-xs text-slate-600">
+                Generates an active 6-character code so security can check your guest in without calling you.
+              </span>
+            </div>
+          </label>
+
+          <div className="flex justify-end pt-2">
+            <button
+              type="submit"
+              disabled={submitting}
+              className="rounded-xl bg-indigo-600 px-6 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 shadow-sm transition disabled:opacity-50"
+            >
+              {submitting
+                ? "Creating Pass..."
+                : isPreapproved
+                ? "Generate Approved Pass"
+                : "Submit Visitor Request"}
+            </button>
+          </div>
+        </form>
+
+        {/* Live Pass Preview Column */}
+        <div className="space-y-4">
+          <div className="rounded-3xl border border-slate-200 bg-white overflow-hidden shadow-sm sticky top-8">
+            <div className="bg-gradient-to-br from-slate-900 via-indigo-950 to-indigo-900 p-5 text-white">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-widest text-indigo-200">
+                  Live Pass Preview
+                </span>
+                <QrCodeIcon className="w-5 h-5 text-indigo-300" />
+              </div>
+              <h3 className="mt-3 text-xl font-bold truncate">{name.trim() || "Visitor Name"}</h3>
+              <p className="text-xs text-indigo-200 mt-0.5 capitalize">
+                {visitorType} {company ? `• ${company}` : ""}
+              </p>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <div className="flex justify-between py-2 border-b border-slate-100">
+                <span className="text-slate-400">Destination</span>
+                <span className="font-semibold text-slate-900">
+                  {profile?.household?.flat_no || "Your Unit"}
+                </span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-slate-100">
+                <span className="text-slate-400">Initial Status</span>
+                <span
+                  className={`font-semibold ${
+                    isPreapproved ? "text-emerald-600" : "text-amber-600"
+                  }`}
+                >
+                  {isPreapproved ? "Pre-Approved" : "Pending Approval"}
+                </span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-slate-100">
+                <span className="text-slate-400">Group Size</span>
+                <span className="font-semibold text-slate-900">{guestCount} person(s)</span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-slate-100">
+                <span className="text-slate-400">Vehicle</span>
+                <span className="font-mono font-semibold text-slate-900">
+                  {vehicleNo || "None"}
+                </span>
+              </div>
+              <div className="pt-1 text-slate-500">
+                Valid from <strong className="text-slate-800">{formatDateTime(scheduledFrom)}</strong>
+              </div>
             </div>
           </div>
         </div>
       </div>
 
-      {chatOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-          <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden flex flex-col h-[520px] border border-slate-200">
-            <div className="bg-slate-900 p-4 flex justify-between items-center text-white">
-              <h3 className="font-semibold tracking-tight">AI Assistant</h3>
-              <button onClick={() => setChatOpen(false)} className="text-slate-300 hover:text-white" type="button">
-                ✕
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4 bg-slate-50 space-y-3">
-              {chatMessages.length === 0 && (
-                <div className="text-center text-gray-500 mt-20">
-                  <p className="mb-2">👋 How can I help?</p>
-                  <p className="text-xs">Try "Schedule a guest for tomorrow 5pm"</p>
-                </div>
-              )}
-              {chatMessages.map((m, i) => (
-                <div key={i} className={`flex ${m.from === 'bot' ? 'justify-start' : 'justify-end'}`}>
-                  <div className={`max-w-[80%] rounded-2xl px-4 py-2 text-sm ${m.from === 'bot'
-                      ? 'bg-white border border-gray-200 text-gray-800 shadow-sm rounded-tl-none'
-                      : 'bg-blue-600 text-white shadow-sm rounded-tr-none'
-                    }`}>
-                    {m.text}
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <div className="p-4 bg-white border-t border-slate-200 flex gap-2">
-              <input
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") handleChatSend();
-                }}
-                className="flex-1 border border-slate-200 rounded-full px-4 py-2 text-sm outline-none focus:ring-4 focus:ring-slate-100 focus:border-slate-300"
-                placeholder="Type a message..."
-                autoFocus
-                disabled={chatLoading}
-              />
-              <button
-                onClick={handleChatSend}
-                disabled={chatLoading || !chatInput.trim()}
-                className={`w-10 h-10 rounded-full flex items-center justify-center transition ${
-                  chatLoading || !chatInput.trim()
-                    ? "bg-slate-200 text-slate-400 cursor-not-allowed"
-                    : "bg-blue-600 text-white hover:bg-blue-700"
-                }`}
-                type="button"
-              >
-                ➝
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+      <PassCardModal visitor={createdPass} onClose={() => setCreatedPass(null)} />
+    </AppShell>
   );
 }
